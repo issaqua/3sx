@@ -20,8 +20,170 @@
 
 static s32 flPS2ConvertTextureFromContext(plContext* lpcontext, FLTexture* lpflTexture, u32 type);
 u32 flPS2GetTextureSize(u32 format, s32 dw, s32 dh, s32 bnum);
-s32 flPS2LockTexture(Rect* /* unused */, FLTexture* lpflTexture, plContext* lpcontext, u32 flag, s32 /* unused */);
+static s32 flPS2LockTexture(FLTexture* lpflTexture, plContext* lpcontext, u32 flag);
 s32 flPS2UnlockTexture(FLTexture*);
+
+/* ===================== Lane C: shallow helpers (behaviour-preserving) =====================
+ * Decomposed from the large VRAM routines below. Public API and data tables unchanged.
+ * The pixelformat helpers reproduce the exact field values the original switches set. */
+
+/* ---- flPS2ConvertContext pixel decomposition ---- */
+
+typedef struct {
+    u32 r;
+    u32 g;
+    u32 b;
+    u32 a;
+} flRGBA;
+
+typedef struct {
+    u32 type;
+    u32 direction;
+    u32 wk0;
+    u32 wk1;
+    s32 y;
+    s32 x;
+} flCvtState;
+
+static u32 flPS2ReadPixel(const u8* src, s32 bitdepth) {
+    switch (bitdepth) {
+    case 2:
+        return ((u16*)src)[0];
+    case 3:
+        return (src[2] << 16) | (src[1] << 8) | src[0];
+    default:
+        return ((u32*)src)[0]; /* bitdepth 4 */
+    }
+}
+
+static void flPS2WritePixel(u8* dst, s32 bitdepth, u32 color, const flRGBA* c) {
+    switch (bitdepth) {
+    case 2:
+        ((u16*)dst)[0] = color;
+        break;
+    case 3:
+        dst[0] = c->r;
+        dst[1] = c->g;
+        dst[2] = c->b;
+        break;
+    default:
+        ((u32*)dst)[0] = color;
+        break; /* bitdepth 4 */
+    }
+}
+
+static u32 flPS2Alpha32ToDst(u32 a, u32 direction) {
+    if (direction != 0) {
+        return (a == 0x80) ? 0xFF : a * 2;
+    }
+
+    if (a == 0xFF) {
+        return 0x80;
+    }
+
+    if (a == 0) {
+        return 0;
+    }
+
+    return (a >> 1) == 0 ? 1 : (a >> 1);
+}
+
+static void flPS2SplitChannels(const plContext* s, u32 color, flRGBA* out) {
+    out->r = (s->pixelformat.rm & (color >> s->pixelformat.rs)) << (8 - s->pixelformat.rl);
+    out->g = (s->pixelformat.gm & (color >> s->pixelformat.gs)) << (8 - s->pixelformat.gl);
+    out->b = (s->pixelformat.bm & (color >> s->pixelformat.bs)) << (8 - s->pixelformat.bl);
+    out->a = (s->pixelformat.am & (color >> s->pixelformat.as)) << (8 - s->pixelformat.al);
+}
+
+static u32 flPS2MergeChannels(const plContext* d, const flRGBA* c) {
+    return ((d->pixelformat.am & (c->a >> (8 - d->pixelformat.al))) << d->pixelformat.as) |
+           (((d->pixelformat.bm & (c->b >> (8 - d->pixelformat.bl))) << d->pixelformat.bs) |
+            (((d->pixelformat.rm & (c->r >> (8 - d->pixelformat.rl))) << d->pixelformat.rs) |
+             ((d->pixelformat.gm & (c->g >> (8 - d->pixelformat.gl))) << d->pixelformat.gs)));
+}
+
+static u8* flPS2SrcLinePtr(u8* keep_src, s32 bitdepth, flCvtState* st) {
+    if ((st->type == 1) && (st->direction == 1)) {
+        return keep_src + bitdepth * st->wk0;
+    }
+
+    u8* p = keep_src + st->wk1;
+    st->wk1 += bitdepth;
+    return p;
+}
+
+static u8* flPS2DstLinePtr(u8* keep_dst, const plContext* d, flCvtState* st) {
+    if ((st->type == 1) && (st->direction == 0)) {
+        return keep_dst + d->bitdepth * st->wk0;
+    }
+
+    return keep_dst + (d->pitch * st->y) + (d->bitdepth * st->x);
+}
+
+/* ---- flPS2GetTextureInfoFromContext decomposition ---- */
+
+static s32 flPS2CheckMipChain(plContext* bits, s32 bnum) {
+    if (bnum <= 1) {
+        return 1;
+    }
+
+    if (bnum > 7) {
+        flLogOut("Not supported mipmap texture @flPS2GetTextureInfoFromContext");
+        assert(0);
+        return 0;
+    }
+
+    s32 ok = 1;
+    plContext* lpcon = bits + 1;
+    s32 dw = bits->width;
+    s32 dh = bits->height;
+
+    for (s32 lp0 = 1; lp0 < bnum; lp0++) {
+        dw >>= 1;
+        dh >>= 1;
+        ok = ok && ((lpcon->width == dw) && (lpcon->height == dh));
+        lpcon += 1;
+    }
+
+    if (!ok) {
+        flLogOut("Not supported mipmap texture @flPS2GetTextureInfoFromContext");
+        assert(0);
+        return 0;
+    }
+
+    return 1;
+}
+
+static s32 flPS2TextureFormat(s32 bitdepth, u32* format, u32* out_bd) {
+    switch (bitdepth) {
+    case 0:
+        *format = SCE_GS_PSMT4;
+        *out_bd = 0;
+        break;
+    case 1:
+        *format = SCE_GS_PSMT8;
+        *out_bd = 1;
+        break;
+    case 2:
+        *format = SCE_GS_PSMCT16;
+        *out_bd = 2;
+        break;
+    case 3:
+        *format = SCE_GS_PSMCT24;
+        *out_bd = 3;
+        break;
+    case 4:
+        *format = SCE_GS_PSMCT32;
+        *out_bd = 4;
+        break;
+    default:
+        flLogOut("Not supported texture bit depth @flPS2GetTextureInfoFromContext");
+        assert(0);
+        return 0;
+    }
+
+    return 1;
+}
 
 u32 flCreateTextureHandle(plContext* bits, u32 flag) {
     FLTexture* lpflTexture;
@@ -45,37 +207,10 @@ u32 flCreateTextureHandle(plContext* bits, u32 flag) {
 }
 
 s32 flPS2GetTextureInfoFromContext(plContext* bits, s32 bnum, u32 th, u32 flag) {
-    FLTexture* lpflTexture;
-    s32 lp0;
-    s32 dw;
-    s32 dh;
-    plContext* lpcon;
+    FLTexture* lpflTexture = &flTexture[LO_16_BITS(th) - 1];
 
-    lpflTexture = &flTexture[LO_16_BITS(th) - 1];
-
-    if (bnum > 1) {
-        if (bnum > 7) {
-            flLogOut("Not supported mipmap texture @flPS2GetTextureInfoFromContext");
-            assert(0);
-            return 0;
-        }
-
-        lpcon = bits + 1;
-        dw = bits->width;
-        dh = bits->height;
-
-        for (lp0 = 1; lp0 < bnum; lp0++) {
-            dw >>= 1;
-            dh >>= 1;
-
-            if ((lpcon->width != dw) || (lpcon->height != dh)) {
-                flLogOut("Not supported mipmap texture @flPS2GetTextureInfoFromContext");
-                assert(0);
-                return 0;
-            }
-
-            lpcon += 1;
-        }
+    if (!flPS2CheckMipChain(bits, bnum)) {
+        return 0;
     }
 
     lpflTexture->be_flag = 1;
@@ -88,36 +223,8 @@ s32 flPS2GetTextureInfoFromContext(plContext* bits, s32 bnum, u32 th, u32 flag) 
     lpflTexture->lock_flag = 0;
     lpflTexture->tex_num = bnum;
 
-    switch (bits->bitdepth) {
-    default:
-        flLogOut("Not supported texture bit depth @flPS2GetTextureInfoFromContext");
-        assert(0);
+    if (!flPS2TextureFormat(bits->bitdepth, &lpflTexture->format, &lpflTexture->bitdepth)) {
         return 0;
-
-    case 0:
-        lpflTexture->format = SCE_GS_PSMT4;
-        lpflTexture->bitdepth = 0;
-        break;
-
-    case 1:
-        lpflTexture->format = SCE_GS_PSMT8;
-        lpflTexture->bitdepth = 1;
-        break;
-
-    case 2:
-        lpflTexture->format = SCE_GS_PSMCT16;
-        lpflTexture->bitdepth = 2;
-        break;
-
-    case 3:
-        lpflTexture->format = SCE_GS_PSMCT24;
-        lpflTexture->bitdepth = 3;
-        break;
-
-    case 4:
-        lpflTexture->format = SCE_GS_PSMCT32;
-        lpflTexture->bitdepth = 4;
-        break;
     }
 
     lpflTexture->size =
@@ -287,7 +394,7 @@ s32 flLockTexture(Rect* lprect, u32 th, plContext* lpcontext, u32 flag) {
         return 0;
     }
 
-    return flPS2LockTexture(lprect, lpflTexture, lpcontext, flag, 0);
+    return flPS2LockTexture(lpflTexture, lpcontext, flag);
 }
 
 s32 flLockPalette(Rect* lprect, u32 th, plContext* lpcontext, u32 flag) {
@@ -301,7 +408,7 @@ s32 flLockPalette(Rect* lprect, u32 th, plContext* lpcontext, u32 flag) {
         return 0;
     }
 
-    if (flPS2LockTexture(lprect, lpflPalette, lpcontext, flag, 1) == 0) {
+    if (flPS2LockTexture(lpflPalette, lpcontext, flag) == 0) {
         return 0;
     }
 
@@ -317,11 +424,204 @@ s32 flLockPalette(Rect* lprect, u32 th, plContext* lpcontext, u32 flag) {
     return 1;
 }
 
-s32 flPS2LockTexture(Rect* /* unused */, FLTexture* lpflTexture, plContext* lpcontext, u32 flag, s32 /* unused */) {
+/* ---- flPS2LockTexture pixelformat presets (behaviour-preserving) ---- */
+
+static void flPS2Pf16Base(plContext* c) {
+    c->pixelformat.rl = 5;
+    c->pixelformat.rs = 0xA;
+    c->pixelformat.rm = 0x1F;
+    c->pixelformat.gl = 5;
+    c->pixelformat.gs = 5;
+    c->pixelformat.gm = 0x1F;
+    c->pixelformat.bl = 5;
+    c->pixelformat.bs = 0;
+    c->pixelformat.bm = 0x1F;
+    c->pixelformat.al = 1;
+    c->pixelformat.as = 0xF;
+    c->pixelformat.am = 1;
+}
+
+static void flPS2Pf16Swap(plContext* c) {
+    flPS2Pf16Base(c);
+    c->pixelformat.rs = 0;
+    c->pixelformat.bs = 0xA;
+}
+
+static void flPS2Pf24Base(plContext* c) {
+    c->pixelformat.rl = 8;
+    c->pixelformat.rs = 0x10;
+    c->pixelformat.rm = 0xFF;
+    c->pixelformat.gl = 8;
+    c->pixelformat.gs = 8;
+    c->pixelformat.gm = 0xFF;
+    c->pixelformat.bl = 8;
+    c->pixelformat.bs = 0;
+    c->pixelformat.bm = 0xFF;
+    c->pixelformat.al = 0;
+    c->pixelformat.as = 0;
+    c->pixelformat.am = 0;
+}
+
+static void flPS2Pf24Swap(plContext* c) {
+    flPS2Pf24Base(c);
+    c->pixelformat.rs = 0;
+    c->pixelformat.bs = 0x10;
+}
+
+static void flPS2Pf32Base(plContext* c) {
+    c->pixelformat.rl = 8;
+    c->pixelformat.rs = 0x10;
+    c->pixelformat.rm = 0xFF;
+    c->pixelformat.gl = 8;
+    c->pixelformat.gs = 8;
+    c->pixelformat.gm = 0xFF;
+    c->pixelformat.bl = 8;
+    c->pixelformat.bs = 0;
+    c->pixelformat.bm = 0xFF;
+    c->pixelformat.al = 8;
+    c->pixelformat.as = 0x18;
+    c->pixelformat.am = 0xFF;
+}
+
+static void flPS2Pf32Swap(plContext* c) {
+    flPS2Pf32Base(c);
+    c->pixelformat.rs = 0;
+    c->pixelformat.bs = 0x10;
+}
+
+/* ---- flPS2LockTexture format dispatch ---- */
+
+static void flPS2LockFormatPlain(plContext* lpcontext, s32 format) {
+    switch (format) {
+    case 20:
+        lpcontext->bitdepth = 0;
+        lpcontext->pitch = lpcontext->width / 2;
+        break;
+    case 19:
+        lpcontext->bitdepth = 1;
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        break;
+    case 2:
+        lpcontext->bitdepth = 2;
+        flPS2Pf16Swap(lpcontext);
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        break;
+    case 1:
+        lpcontext->bitdepth = 3;
+        flPS2Pf24Swap(lpcontext);
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        break;
+    case 0:
+        lpcontext->bitdepth = 4;
+        flPS2Pf32Swap(lpcontext);
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        break;
+    }
+}
+
+static void flPS2LockFormatConvert(plContext* lpcontext, plContext* src, FLTexture* lpflTexture, s32 format) {
+    switch (format) {
+    case 20:
+        lpcontext->bitdepth = 0;
+        lpcontext->pitch = lpcontext->width / 2;
+        flMemcpy(lpcontext->ptr, src->ptr, lpflTexture->size);
+        break;
+    case 19:
+        lpcontext->bitdepth = 1;
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        flMemcpy(lpcontext->ptr, src->ptr, lpflTexture->size);
+        break;
+    case 2:
+        lpcontext->bitdepth = 2;
+        flPS2Pf16Base(lpcontext);
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        src->bitdepth = 2;
+        flPS2Pf16Swap(src);
+        src->pitch = src->width * src->bitdepth;
+        plConvertContext(lpcontext, src);
+        break;
+    case 1:
+        lpcontext->bitdepth = 3;
+        flPS2Pf24Base(lpcontext);
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        src->bitdepth = 3;
+        flPS2Pf24Swap(src);
+        src->pitch = src->width * src->bitdepth;
+        plConvertContext(lpcontext, src);
+        break;
+    case 0:
+        lpcontext->bitdepth = 4;
+        flPS2Pf32Base(lpcontext);
+        lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
+        src->bitdepth = 4;
+        flPS2Pf32Swap(src);
+        src->pitch = src->width * src->bitdepth;
+        plConvertContext(lpcontext, src);
+        break;
+    }
+}
+
+/* ---- flPS2LockTexture flag cases ---- */
+
+static void flPS2LockCase0(FLTexture* lpflTexture, plContext* lpcontext) {
     u8* buff_ptr;
     u8* buff_ptr1;
     plContext src;
 
+    if (lpflTexture->mem_handle == 0) {
+        buff_ptr1 = mflTemporaryUse(lpflTexture->size * 2);
+        buff_ptr = buff_ptr1 + lpflTexture->size;
+        // Loading an image from VRAM used to be here
+    } else {
+        buff_ptr = mflTemporaryUse(lpflTexture->size);
+        buff_ptr1 = flPS2GetSystemBuffAdrs(lpflTexture->mem_handle);
+    }
+
+    lpflTexture->lock_ptr = (uintptr_t)buff_ptr;
+    lpcontext->ptr = buff_ptr;
+    src.desc = lpcontext->desc;
+    src.width = lpcontext->width;
+    src.height = lpcontext->height;
+    src.ptr = buff_ptr1;
+
+    flPS2LockFormatConvert(lpcontext, &src, lpflTexture, lpflTexture->format);
+}
+
+static void flPS2LockCase1(FLTexture* lpflTexture, plContext* lpcontext) {
+    u8* buff_ptr;
+    u8* buff_ptr1;
+
+    buff_ptr = mflTemporaryUse(lpflTexture->size);
+
+    if (lpflTexture->mem_handle == 0) {
+        // Loading an image from VRAM used to be here
+    } else {
+        buff_ptr1 = flPS2GetSystemBuffAdrs(lpflTexture->mem_handle);
+        flMemcpy(buff_ptr, buff_ptr1, lpflTexture->size);
+    }
+
+    lpflTexture->lock_ptr = (uintptr_t)buff_ptr;
+    lpcontext->ptr = buff_ptr;
+
+    flPS2LockFormatPlain(lpcontext, lpflTexture->format);
+}
+
+static void flPS2LockCase23(FLTexture* lpflTexture, plContext* lpcontext) {
+    u8* buff_ptr;
+
+    if (lpflTexture->mem_handle == 0) {
+        buff_ptr = mflTemporaryUse(lpflTexture->size);
+    } else {
+        buff_ptr = flPS2GetSystemBuffAdrs(lpflTexture->mem_handle);
+    }
+
+    lpflTexture->lock_ptr = (uintptr_t)buff_ptr;
+    lpcontext->ptr = buff_ptr;
+
+    flPS2LockFormatPlain(lpcontext, lpflTexture->format);
+}
+
+static s32 flPS2LockTexture(FLTexture* lpflTexture, plContext* lpcontext, u32 flag) {
     lpflTexture->lock_flag = flag;
     lpcontext->desc = lpflTexture->desc;
     lpcontext->width = lpflTexture->width;
@@ -329,392 +629,14 @@ s32 flPS2LockTexture(Rect* /* unused */, FLTexture* lpflTexture, plContext* lpco
 
     switch (flag & 3) {
     case 0:
-        if (lpflTexture->mem_handle == 0) {
-            buff_ptr1 = mflTemporaryUse(lpflTexture->size * 2);
-            buff_ptr = buff_ptr1 + lpflTexture->size;
-            // Loading an image from VRAM used to be here
-        } else {
-            buff_ptr = mflTemporaryUse(lpflTexture->size);
-            buff_ptr1 = flPS2GetSystemBuffAdrs(lpflTexture->mem_handle);
-        }
-
-        lpflTexture->lock_ptr = (uintptr_t)buff_ptr;
-        lpcontext->ptr = buff_ptr;
-        src.desc = lpcontext->desc;
-        src.width = lpcontext->width;
-        src.height = lpcontext->height;
-        src.ptr = buff_ptr1;
-
-        switch (lpflTexture->format) {
-        case 20:
-            lpcontext->bitdepth = 0;
-            lpcontext->pitch = lpcontext->width / 2;
-            flMemcpy(buff_ptr, buff_ptr1, lpflTexture->size);
-            break;
-
-        case 19:
-            lpcontext->bitdepth = 1;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            flMemcpy(buff_ptr, buff_ptr1, lpflTexture->size);
-            break;
-
-        case 2:
-            lpcontext->bitdepth = 2;
-            lpcontext->pixelformat.rl = 5;
-            lpcontext->pixelformat.rs = 0xA;
-            lpcontext->pixelformat.rm = 0x1F;
-            lpcontext->pixelformat.gl = 5;
-            lpcontext->pixelformat.gs = 5;
-            lpcontext->pixelformat.gm = 0x1F;
-            lpcontext->pixelformat.bl = 5;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0x1F;
-            lpcontext->pixelformat.al = 1;
-            lpcontext->pixelformat.as = 0xF;
-            lpcontext->pixelformat.am = 1;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            src.bitdepth = 2;
-            src.pixelformat.rl = 5;
-            src.pixelformat.rs = 0xA;
-            src.pixelformat.rm = 0x1F;
-            src.pixelformat.gl = 5;
-            src.pixelformat.gs = 5;
-            src.pixelformat.gm = 0x1F;
-            src.pixelformat.bl = 5;
-            src.pixelformat.bs = 0;
-            src.pixelformat.bm = 0x1F;
-            src.pixelformat.al = 1;
-            src.pixelformat.as = 0xF;
-            src.pixelformat.am = 1;
-            src.pixelformat.rs = 0;
-            src.pixelformat.bs = 0xA;
-            src.pixelformat.gl = 5;
-            src.pixelformat.gm = 0x1F;
-            src.pitch = src.width * src.bitdepth;
-            plConvertContext(lpcontext, &src);
-            break;
-
-        case 1:
-            lpcontext->bitdepth = 3;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 0;
-            lpcontext->pixelformat.as = 0;
-            lpcontext->pixelformat.am = 0;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            src.bitdepth = 3;
-            src.pixelformat.rl = 8;
-            src.pixelformat.rs = 0x10;
-            src.pixelformat.rm = 0xFF;
-            src.pixelformat.gl = 8;
-            src.pixelformat.gs = 8;
-            src.pixelformat.gm = 0xFF;
-            src.pixelformat.bl = 8;
-            src.pixelformat.bs = 0;
-            src.pixelformat.bm = 0xFF;
-            src.pixelformat.al = 0;
-            src.pixelformat.as = 0;
-            src.pixelformat.am = 0;
-            src.pixelformat.rs = 0;
-            src.pixelformat.bs = 0x10;
-            src.pitch = src.width * src.bitdepth;
-            plConvertContext(lpcontext, &src);
-            break;
-
-        case 0:
-            lpcontext->bitdepth = 4;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 8;
-            lpcontext->pixelformat.as = 0x18;
-            lpcontext->pixelformat.am = 0xFF;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            src.bitdepth = 4;
-            src.pixelformat.rl = 8;
-            src.pixelformat.rs = 0x10;
-            src.pixelformat.rm = 0xFF;
-            src.pixelformat.gl = 8;
-            src.pixelformat.gs = 8;
-            src.pixelformat.gm = 0xFF;
-            src.pixelformat.bl = 8;
-            src.pixelformat.bs = 0;
-            src.pixelformat.bm = 0xFF;
-            src.pixelformat.al = 8;
-            src.pixelformat.as = 0x18;
-            src.pixelformat.am = 0xFF;
-            src.pixelformat.rs = 0;
-            src.pixelformat.bs = 0x10;
-            src.pitch = src.width * src.bitdepth;
-            plConvertContext(lpcontext, &src);
-            break;
-        }
-
+        flPS2LockCase0(lpflTexture, lpcontext);
         break;
-
     case 1:
-        buff_ptr = mflTemporaryUse(lpflTexture->size);
-
-        if (lpflTexture->mem_handle == 0) {
-            // Loading an image from VRAM used to be here
-        } else {
-            buff_ptr1 = flPS2GetSystemBuffAdrs(lpflTexture->mem_handle);
-            flMemcpy(buff_ptr, buff_ptr1, lpflTexture->size);
-        }
-
-        lpflTexture->lock_ptr = (uintptr_t)buff_ptr;
-        lpcontext->ptr = buff_ptr;
-
-        switch (lpflTexture->format) {
-        case 20:
-            lpcontext->bitdepth = 0;
-            lpcontext->pitch = lpcontext->width / 2;
-            break;
-
-        case 19:
-            lpcontext->bitdepth = 1;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 2:
-            lpcontext->bitdepth = 2;
-            lpcontext->pixelformat.rl = 5;
-            lpcontext->pixelformat.rs = 0xA;
-            lpcontext->pixelformat.rm = 0x1F;
-            lpcontext->pixelformat.gl = 5;
-            lpcontext->pixelformat.gs = 5;
-            lpcontext->pixelformat.gm = 0x1F;
-            lpcontext->pixelformat.bl = 5;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0x1F;
-            lpcontext->pixelformat.al = 1;
-            lpcontext->pixelformat.as = 0xF;
-            lpcontext->pixelformat.am = 1;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0xA;
-            lpcontext->pixelformat.gl = 5;
-            lpcontext->pixelformat.gm = 0x1F;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 1:
-            lpcontext->bitdepth = 3;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 0;
-            lpcontext->pixelformat.as = 0;
-            lpcontext->pixelformat.am = 0;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0x10;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 0:
-            lpcontext->bitdepth = 4;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 8;
-            lpcontext->pixelformat.as = 0x18;
-            lpcontext->pixelformat.am = 0xFF;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0x10;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-        }
-
+        flPS2LockCase1(lpflTexture, lpcontext);
         break;
-
     case 2:
-        if (lpflTexture->mem_handle == 0) {
-            buff_ptr = mflTemporaryUse(lpflTexture->size);
-        } else {
-            buff_ptr = flPS2GetSystemBuffAdrs(lpflTexture->mem_handle);
-        }
-
-        lpflTexture->lock_ptr = (uintptr_t)buff_ptr;
-        lpcontext->ptr = buff_ptr;
-
-        switch (lpflTexture->format) {
-        case 20:
-            lpcontext->bitdepth = 0;
-            lpcontext->pitch = lpcontext->width / 2;
-            break;
-
-        case 19:
-            lpcontext->bitdepth = 1;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 2:
-            lpcontext->bitdepth = 2;
-            lpcontext->pixelformat.rl = 5;
-            lpcontext->pixelformat.rs = 0xA;
-            lpcontext->pixelformat.rm = 0x1F;
-            lpcontext->pixelformat.gl = 5;
-            lpcontext->pixelformat.gs = 5;
-            lpcontext->pixelformat.gm = 0x1F;
-            lpcontext->pixelformat.bl = 5;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0x1F;
-            lpcontext->pixelformat.al = 1;
-            lpcontext->pixelformat.as = 0xF;
-            lpcontext->pixelformat.am = 1;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0xA;
-            lpcontext->pixelformat.gl = 5;
-            lpcontext->pixelformat.gm = 0x1F;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 1:
-            lpcontext->bitdepth = 3;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 0;
-            lpcontext->pixelformat.as = 0;
-            lpcontext->pixelformat.am = 0;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0x10;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 0:
-            lpcontext->bitdepth = 4;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 8;
-            lpcontext->pixelformat.as = 0x18;
-            lpcontext->pixelformat.am = 0xFF;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0x10;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-        }
-
-        break;
-
     case 3:
-        if (lpflTexture->mem_handle == 0) {
-            buff_ptr = mflTemporaryUse(lpflTexture->size);
-        } else {
-            buff_ptr = flPS2GetSystemBuffAdrs(lpflTexture->mem_handle);
-        }
-
-        lpflTexture->lock_ptr = (uintptr_t)buff_ptr;
-        lpcontext->ptr = buff_ptr;
-
-        switch (lpflTexture->format) {
-        case 20:
-            lpcontext->bitdepth = 0;
-            lpcontext->pitch = lpcontext->width / 2;
-            break;
-
-        case 19:
-            lpcontext->bitdepth = 1;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 2:
-            lpcontext->bitdepth = 2;
-            lpcontext->pixelformat.rl = 5;
-            lpcontext->pixelformat.rs = 0xA;
-            lpcontext->pixelformat.rm = 0x1F;
-            lpcontext->pixelformat.gl = 5;
-            lpcontext->pixelformat.gs = 5;
-            lpcontext->pixelformat.gm = 0x1F;
-            lpcontext->pixelformat.bl = 5;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0x1F;
-            lpcontext->pixelformat.al = 1;
-            lpcontext->pixelformat.as = 0xF;
-            lpcontext->pixelformat.am = 1;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0xA;
-            lpcontext->pixelformat.gl = 5;
-            lpcontext->pixelformat.gm = 0x1F;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 1:
-            lpcontext->bitdepth = 3;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 0;
-            lpcontext->pixelformat.as = 0;
-            lpcontext->pixelformat.am = 0;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0x10;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-
-        case 0:
-            lpcontext->bitdepth = 4;
-            lpcontext->pixelformat.rl = 8;
-            lpcontext->pixelformat.rs = 0x10;
-            lpcontext->pixelformat.rm = 0xFF;
-            lpcontext->pixelformat.gl = 8;
-            lpcontext->pixelformat.gs = 8;
-            lpcontext->pixelformat.gm = 0xFF;
-            lpcontext->pixelformat.bl = 8;
-            lpcontext->pixelformat.bs = 0;
-            lpcontext->pixelformat.bm = 0xFF;
-            lpcontext->pixelformat.al = 8;
-            lpcontext->pixelformat.as = 0x18;
-            lpcontext->pixelformat.am = 0xFF;
-            lpcontext->pixelformat.rs = 0;
-            lpcontext->pixelformat.bs = 0x10;
-            lpcontext->pitch = lpcontext->width * lpcontext->bitdepth;
-            break;
-        }
-
+        flPS2LockCase23(lpflTexture, lpcontext);
         break;
     }
 
@@ -1059,13 +981,9 @@ s32 flPS2ConvertTextureFromContext(plContext* lpcontext, FLTexture* lpflTexture,
 s32 flPS2ConvertContext(plContext* lpSrc, plContext* lpDst, u32 direction, u32 type) {
     s32 x;
     s32 y;
-    u32 r;
-    u32 g;
-    u32 b;
-    u32 a;
     u32 color;
-    u32 wk0;
-    u32 wk1;
+    flRGBA px;
+    flCvtState st;
     u8* keep_src;
     u8* keep_dst;
     u8* src;
@@ -1073,85 +991,27 @@ s32 flPS2ConvertContext(plContext* lpSrc, plContext* lpDst, u32 direction, u32 t
 
     keep_src = lpSrc->ptr;
     keep_dst = lpDst->ptr;
-    wk0 = 0;
-    wk1 = 0;
+    st.type = type;
+    st.direction = direction;
+    st.wk0 = 0;
+    st.wk1 = 0;
 
     for (y = 0; y < lpDst->height; y++) {
+        st.y = y;
         for (x = 0; x < lpDst->width; x++) {
-            if ((type == 1) && (direction == 1)) {
-                src = keep_src;
-                src += lpSrc->bitdepth * wk0;
-            } else {
-                src = keep_src + wk1;
-                wk1 += lpSrc->bitdepth;
-            }
-
-            switch (lpSrc->bitdepth) {
-            case 2:
-                color = ((u16*)src)[0];
-                break;
-
-            case 3:
-                color = (src[2] << 16) | (src[1] << 8) | src[0];
-                break;
-
-            case 4:
-                color = ((u32*)src)[0];
-                break;
-            }
-
-            r = (lpSrc->pixelformat.rm & (color >> lpSrc->pixelformat.rs)) << (8 - lpSrc->pixelformat.rl);
-            g = (lpSrc->pixelformat.gm & (color >> lpSrc->pixelformat.gs)) << (8 - lpSrc->pixelformat.gl);
-            b = (lpSrc->pixelformat.bm & (color >> lpSrc->pixelformat.bs)) << (8 - lpSrc->pixelformat.bl);
-            a = (lpSrc->pixelformat.am & (color >> lpSrc->pixelformat.as)) << (8 - lpSrc->pixelformat.al);
-
-            if ((type == 1) && (direction == 0)) {
-                dst = keep_dst;
-                dst += lpDst->bitdepth * wk0;
-            } else {
-                dst = keep_dst + (lpDst->pitch * y) + (lpDst->bitdepth * x);
-            }
+            st.x = x;
+            src = flPS2SrcLinePtr(keep_src, lpSrc->bitdepth, &st);
+            color = flPS2ReadPixel(src, lpSrc->bitdepth);
+            flPS2SplitChannels(lpSrc, color, &px);
+            dst = flPS2DstLinePtr(keep_dst, lpDst, &st);
 
             if (lpSrc->bitdepth == 4) {
-                if (direction == 0) {
-                    if (a == 0xFF) {
-                        a = 0x80;
-                    } else if (a != 0) {
-                        a >>= 1;
-
-                        if (a == 0) {
-                            a = 1;
-                        }
-                    }
-                } else if (a == 0x80) {
-                    a = 0xFF;
-                } else {
-                    a *= 2;
-                }
+                px.a = flPS2Alpha32ToDst(px.a, direction);
             }
 
-            color = ((lpDst->pixelformat.am & (a >> (8 - lpDst->pixelformat.al))) << lpDst->pixelformat.as) |
-                    (((lpDst->pixelformat.bm & (b >> (8 - lpDst->pixelformat.bl))) << lpDst->pixelformat.bs) |
-                     (((lpDst->pixelformat.rm & (r >> (8 - lpDst->pixelformat.rl))) << lpDst->pixelformat.rs) |
-                      ((lpDst->pixelformat.gm & (g >> (8 - lpDst->pixelformat.gl))) << lpDst->pixelformat.gs)));
-
-            switch (lpSrc->bitdepth) {
-            case 2:
-                ((u16*)dst)[0] = color;
-                break;
-
-            case 3:
-                dst[0] = r;
-                dst[1] = g;
-                dst[2] = b;
-                break;
-
-            case 4:
-                ((u32*)dst)[0] = color;
-                break;
-            }
-
-            wk0 += 1;
+            color = flPS2MergeChannels(lpDst, &px);
+            flPS2WritePixel(dst, lpSrc->bitdepth, color, &px);
+            st.wk0 += 1;
         }
     }
 
