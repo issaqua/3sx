@@ -60,61 +60,715 @@ void spgauge_work_clear(s8 Stpl_Num);
 void spgauge_wipe_write(s8 Stpl_Num);
 void sa_waku_trans(s8 Stpl_Num, s8 Spg_Col);
 
+/* ---------------------------------------------------------------------------
+ * Lane C calibration helpers (static, file-local).
+ *
+ * Behaviour-preserving decomposition of the gauge state machines: the four
+ * init prologues, the sast time/max step bodies and the colour-change selects
+ * are lifted into shallow predicates and step helpers. Public symbols, the
+ * SPG_DAT surface and the data tables are unchanged.
+ * --------------------------------------------------------------------------- */
+
+/* Gauge geometry derived from the stock length (shared by the init prologues). */
+static void spg_dat_gauge_geometry(s8 pl) {
+    spg_dat[pl].mass_len = spg_dat[pl].spg_len - 5;
+
+    if (spg_dat[pl].spg_len & 1) {
+        spg_dat[pl].mchar = 5;
+    } else {
+        spg_dat[pl].mass_len = spg_dat[pl].mass_len - 1;
+        spg_dat[pl].mchar = 6;
+    }
+
+    spg_dat[pl].mass_len /= 2;
+}
+
+/* Per-player gauge reset shared by the four init prologues. `demo` selects
+ * the demo-init fields (full stock); otherwise the match-init zeros apply. */
+static void spg_dat_player_reset(s8 pl, s8 demo) {
+    if (demo) {
+        demo_set_sa_full(&super_arts[pl]);
+        spg_dat[pl].current_spg = super_arts[pl].gauge_len;
+        spg_dat[pl].old_spg = super_arts[pl].gauge_len;
+        spg_dat[pl].spg_level = super_arts[pl].store;
+        spg_dat[pl].flag = 1;
+        spg_dat[pl].kind = 1;
+        spg_dat[pl].max_old = 1;
+        spg_dat[pl].max_rno = 2;
+        spg_dat[pl].time_rno = 5;
+    } else {
+        spg_dat[pl].current_spg = 0;
+        spg_dat[pl].old_spg = 0;
+        spg_dat[pl].spg_level = 0;
+        spg_dat[pl].flag = 0;
+        spg_dat[pl].kind = 0;
+        spg_dat[pl].max_old = 0;
+        spg_dat[pl].max_rno = 0;
+        spg_dat[pl].time_rno = 0;
+    }
+
+    spg_dat[pl].spgtbl_ptr = spgauge_puttbl[pl];
+    spg_dat[pl].spg_maxlevel = super_arts[pl].store_max;
+    spg_dat[pl].spg_len = super_arts[pl].gauge_len / 8;
+    spg_dat[pl].spg_dotlen = super_arts[pl].gauge_len;
+    spg_dat[pl].flag2 = 0;
+    spg_dat[pl].level_flag = 0;
+    spg_dat[pl].timer = 51;
+    spg_dat[pl].timer2 = 2;
+    spg_dat[pl].max = 0;
+    spg_dat[pl].gauge_flash_time = 2;
+    spg_dat[pl].gauge_flash_col = 0;
+    spg_dat[pl].sa_flag = 0;
+    spg_dat[pl].ex_flag = 0;
+    spg_dat[pl].no_chgcol = 0;
+    spg_dat[pl].time_no_clear = 0;
+    spg_dat[pl].sa_mukou = 0;
+    sa_gauge_flash[pl] = 0;
+    spg_dat[pl].spgptbl_ptr = spgauge_postbl[pl];
+
+    if (super_arts[pl].gauge_type == 1) {
+        spg_dat[pl].time = 1;
+        time_flag[pl] = 1;
+    } else {
+        spg_dat[pl].time = 0;
+        time_flag[pl] = 0;
+    }
+
+    spg_dat_gauge_geometry(pl);
+
+    time_operate[pl] = 0;
+    sast_now[pl] = 0;
+    max2[pl] = 0;
+    max_rno2[pl] = 0;
+}
+
+/* Colour-number select shared by the colour-change helpers (p0/p1 values). */
+static void spg_set_col_number(s8 Stpl_Num, u16 col_p0, u16 col_p1) {
+    if (Stpl_Num == 0) {
+        spg_dat[0].spgcol_number = col_p0;
+    } else {
+        spg_dat[1].spgcol_number = col_p1;
+    }
+}
+
+/* Timer-SA moji send gate for one player. */
+static s8 sa_time_player_active(s8 pl) {
+    if (time_flag[pl] != 1) {
+        return 0;
+    }
+
+    return time_operate[pl] == 1;
+}
+
+/* kind/timer2 blink toggle shared by the three state-machine step bodies. */
+static void sast_timer2_kind_toggle(s8 Stpl_Num) {
+    spg_dat[Stpl_Num].timer2--;
+
+    if (spg_dat[Stpl_Num].kind == 0) {
+        if (spg_dat[Stpl_Num].timer2 == 0) {
+            sa_stock_trans(spg_dat[Stpl_Num].spg_level, 0, Stpl_Num);
+            sa_waku_trans(Stpl_Num, 0);
+            spg_dat[Stpl_Num].kind = 1;
+            spg_dat[Stpl_Num].timer2 = 2;
+        }
+    } else if (spg_dat[Stpl_Num].timer2 == 0) {
+        sa_stock_trans(spg_dat[Stpl_Num].spg_level, 1, Stpl_Num);
+        sa_waku_trans(Stpl_Num, 1);
+        spg_dat[Stpl_Num].kind = 0;
+        spg_dat[Stpl_Num].timer2 = 2;
+    }
+}
+
+/* EX-gauge hold guard (time case 3 and max case 1 share this condition). */
+static s8 sast_ex_gauge_guard(s8 Stpl_Num) {
+    if (spg_dat[Stpl_Num].ex_flag == 1 && omop_use_ex_gauge_ix[Stpl_Num] == 0) {
+        return spg_dat[Stpl_Num].max_old == 1 || max_rno2[Stpl_Num] == 1;
+    }
+
+    return 0;
+}
+
+/* Max-branch gauge refresh gate (max case 1 tail). */
+static s8 sast_max_gauge_gate(s8 Stpl_Num) {
+    if (max2[Stpl_Num] != 0) {
+        return 0;
+    }
+
+    if (spg_dat[Stpl_Num].max_old != 0) {
+        return 0;
+    }
+
+    return spg_dat[Stpl_Num].sa_mukou == 0;
+}
+
+/* Time-branch case 1 gate: (!sa_mukou || timer != 0) && (spg_level == store). */
+static s8 sast_time_case1_gate(s8 Stpl_Num) {
+    if (spg_dat[Stpl_Num].sa_mukou && (spg_dat[Stpl_Num].timer == 0)) {
+        return 0;
+    }
+
+    return spg_dat[Stpl_Num].spg_level == plw[Stpl_Num].sa->store;
+}
+
+/* Time-branch case 0 body. Returns 1 to fall through into case 1, 0 once the
+ * case-3 entry takes over. */
+static s8 sast_time_case0(s8 Stpl_Num) {
+    if (plw[Stpl_Num].sa->ok == -1) {
+        spg_dat[Stpl_Num].time_rno = 1;
+        return 1;
+    }
+
+    if (plw[Stpl_Num].sa->store > spg_dat[Stpl_Num].spg_level) {
+        spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
+        sa_gauge_trans(Stpl_Num);
+        spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
+        sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
+    }
+
+    spg_dat[Stpl_Num].time_rno = 3;
+    return 0;
+}
+
+/* Time-branch case 1 body. Returns 1 when the jump block must run. */
+static s8 sast_time_case1(s8 Stpl_Num) {
+    spg_dat[Stpl_Num].timer--;
+
+    if (sast_time_case1_gate(Stpl_Num)) {
+        sast_timer2_kind_toggle(Stpl_Num);
+        return 0;
+    }
+
+    if (spg_dat[Stpl_Num].sa_flag != 0 && spg_dat[Stpl_Num].sa_mukou == 0) {
+        sa_waku_trans(Stpl_Num, 1);
+        sa_moji_trans(Stpl_Num, 1, 1);
+        time_operate[Stpl_Num] = 1;
+        sast_color_chenge(Stpl_Num);
+        spg_dat[Stpl_Num].time_rno = 2;
+        spg_dat[Stpl_Num].no_chgcol = 1;
+
+        spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
+        sa_gauge_trans(Stpl_Num);
+        return 0;
+    }
+
+    return 1;
+}
+
+/* Time-branch jump block (reached from case 1 and from case 3 -> case 4). */
+static void sast_time_jump(s8 Stpl_Num) {
+    time_operate[Stpl_Num] = 0;
+    sast_color_chenge(Stpl_Num);
+    spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
+    sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
+    sa_waku_trans(Stpl_Num, col);
+
+    if (max2[Stpl_Num] == 0 && spg_dat[Stpl_Num].sa_mukou == 0) {
+        sa_gauge_trans(Stpl_Num);
+    }
+
+    spg_dat[Stpl_Num].flag = 0;
+    spg_dat[Stpl_Num].time_rno = 5;
+    spg_dat[Stpl_Num].max_rno = 0;
+    spg_dat[Stpl_Num].sa_flag = 0;
+    spg_dat[Stpl_Num].ex_flag = 0;
+    spg_dat[Stpl_Num].no_chgcol = 0;
+    spg_dat[Stpl_Num].sa_mukou = 0;
+
+    spg_dat[Stpl_Num].flag2 = 0;
+    sast_now[Stpl_Num] = 0;
+}
+
+static void sast_time_run_case1(s8 Stpl_Num) {
+    if (!sast_time_case1(Stpl_Num)) {
+        return;
+    }
+
+    sast_time_jump(Stpl_Num);
+}
+
+/* Time-branch case 2 body. */
+static void sast_time_case2(s8 Stpl_Num) {
+    if (spg_dat[Stpl_Num].current_spg > 0 && plw[Stpl_Num].sa->ok == -1) {
+        if (spg_dat[Stpl_Num].current_spg != spg_dat[Stpl_Num].old_spg) {
+            sa_gauge_trans(Stpl_Num);
+        }
+
+        spg_dat[Stpl_Num].old_spg = spg_dat[Stpl_Num].current_spg;
+    } else {
+        spg_dat[Stpl_Num].time_rno = 4;
+    }
+}
+
+/* Time-branch case 3 body (also the goto case_3 entry). Returns:
+ * 2 = timer blink path handled; 1 = EX-gauge hold (post-switch A);
+ * 0 = fall through into case 4. */
+static s8 sast_time_case3_body(s8 Stpl_Num) {
+    spg_dat[Stpl_Num].timer--;
+
+    if (spg_dat[Stpl_Num].timer) {
+        sast_timer2_kind_toggle(Stpl_Num);
+        return 2;
+    }
+
+    if (sast_ex_gauge_guard(Stpl_Num)) {
+        return 1;
+    }
+
+    if (plw[Stpl_Num].sa->store == plw[Stpl_Num].sa->store_max) {
+        max2[Stpl_Num] = 1;
+    }
+
+    if (spg_dat[Stpl_Num].sa_mukou == 1) {
+        max2[Stpl_Num] = 0;
+    }
+
+    spg_dat[Stpl_Num].time_rno = 4;
+    return 0;
+}
+
+/* EX-gauge hold commit shared by the post-switch A and post-switch B blocks. */
+static void sast_ex_hold_commit(s8 Stpl_Num) {
+    sast_color_chenge(Stpl_Num);
+    sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
+    sa_waku_trans(Stpl_Num, col);
+
+    spg_dat[Stpl_Num].flag = 1;
+    spg_dat[Stpl_Num].max_old = 1;
+    spg_dat[Stpl_Num].max_rno = 2;
+    spg_dat[Stpl_Num].sa_flag = 0;
+    spg_dat[Stpl_Num].ex_flag = 0;
+    spg_dat[Stpl_Num].sa_mukou = 0;
+    spg_dat[Stpl_Num].flag2 = 0;
+
+    max2[Stpl_Num] = 0;
+    max_rno2[Stpl_Num] = 0;
+    sast_now[Stpl_Num] = 0;
+}
+
+/* Post-switch A block (EX-gauge hold exit from time case 3). */
+static void sast_time_post_a(s8 Stpl_Num) {
+    sast_ex_hold_commit(Stpl_Num);
+
+    spg_dat[Stpl_Num].time_rno = 5;
+    spg_dat[Stpl_Num].no_chgcol = 0;
+}
+
+/* Time-branch case 4 body. */
+static void sast_time_case4_body(s8 Stpl_Num) {
+    if (spg_dat[Stpl_Num].sa_mukou == 0) {
+        sa_moji_trans(Stpl_Num, 1, 0);
+        spg_dat[Stpl_Num].max_old = 0;
+    }
+}
+
+/* case_3 entry: handles all three case-3 outcomes. */
+static void sast_time_enter_case3(s8 Stpl_Num) {
+    s8 outcome = sast_time_case3_body(Stpl_Num);
+
+    if (outcome == 2) {
+        return;
+    }
+
+    if (outcome == 1) {
+        sast_time_post_a(Stpl_Num);
+        return;
+    }
+
+    sast_time_case4_body(Stpl_Num);
+    sast_time_jump(Stpl_Num);
+}
+
+/* case 0 entry: fallthrough into case 1 or handoff to the case-3 entry. */
+static void sast_time_enter_case0(s8 Stpl_Num) {
+    if (sast_time_case0(Stpl_Num)) {
+        sast_time_run_case1(Stpl_Num);
+    } else {
+        sast_time_enter_case3(Stpl_Num);
+    }
+}
+
+/* Whole time branch of sast_control; every path terminates here. */
+static void sast_time_branch(s8 Stpl_Num) {
+    switch (spg_dat[Stpl_Num].time_rno) {
+    case 0:
+        sast_time_enter_case0(Stpl_Num);
+        break;
+
+    case 1:
+        sast_time_run_case1(Stpl_Num);
+        break;
+
+    case 2:
+        sast_time_case2(Stpl_Num);
+        break;
+
+    case 3:
+        sast_time_enter_case3(Stpl_Num);
+        break;
+
+    case 4:
+        sast_time_case4_body(Stpl_Num);
+        sast_time_jump(Stpl_Num);
+        break;
+
+    default:
+    case 5:
+        sast_now[Stpl_Num] = 0;
+        break;
+    }
+}
+
+/* Max-branch case 0 body. */
+static void sast_max_case0(s8 Stpl_Num) {
+    if (plw[Stpl_Num].sa->store > spg_dat[Stpl_Num].spg_level) {
+        spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
+        sa_gauge_trans(Stpl_Num);
+        spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
+        sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
+    }
+
+    spg_dat[Stpl_Num].max_rno = 1;
+}
+
+/* Max-branch case 1 body. Returns: 2 = timer blink path; 1 = EX-gauge hold
+ * (post-switch B); 0 = completed (caller runs the case-2 tail). */
+static s8 sast_max_case1(s8 Stpl_Num) {
+    spg_dat[Stpl_Num].timer--;
+
+    if (spg_dat[Stpl_Num].timer) {
+        sast_timer2_kind_toggle(Stpl_Num);
+        return 2;
+    }
+
+    if (plw[Stpl_Num].sa->store == plw[Stpl_Num].sa->store_max) {
+        max2[Stpl_Num] = 1;
+    }
+
+    if (spg_dat[Stpl_Num].sa_mukou == 1) {
+        max2[Stpl_Num] = 0;
+    }
+
+    if (sast_ex_gauge_guard(Stpl_Num)) {
+        return 1;
+    }
+
+    if (spg_dat[Stpl_Num].max_old != 0 && spg_dat[Stpl_Num].sa_mukou == 0) {
+        sa_moji_trans(Stpl_Num, 0, 0);
+        spg_dat[Stpl_Num].max_old = 0;
+    }
+
+    sast_color_chenge(Stpl_Num);
+    spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
+    sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
+    sa_waku_trans(Stpl_Num, col);
+
+    if (sast_max_gauge_gate(Stpl_Num)) {
+        sa_gauge_trans(Stpl_Num);
+    }
+
+    spg_dat[Stpl_Num].flag = 0;
+    spg_dat[Stpl_Num].max_rno = 2;
+    spg_dat[Stpl_Num].sa_flag = 0;
+    spg_dat[Stpl_Num].ex_flag = 0;
+    spg_dat[Stpl_Num].sa_mukou = 0;
+
+    spg_dat[Stpl_Num].flag2 = 0;
+    sast_now[Stpl_Num] = 0;
+    return 0;
+}
+
+static void sast_max_run_case1(s8 Stpl_Num) {
+    s8 outcome = sast_max_case1(Stpl_Num);
+
+    if (outcome == 2) {
+        return;
+    }
+
+    if (outcome == 1) {
+        sast_ex_hold_commit(Stpl_Num);
+        return;
+    }
+
+    sast_now[Stpl_Num] = 0;
+}
+
+/* Whole max branch of sast_control. */
+static void sast_max_branch(s8 Stpl_Num) {
+    switch (spg_dat[Stpl_Num].max_rno) {
+    case 0:
+        sast_max_case0(Stpl_Num);
+        sast_max_run_case1(Stpl_Num);
+        break;
+
+    case 1:
+        sast_max_run_case1(Stpl_Num);
+        break;
+
+    default:
+    case 2:
+        sast_now[Stpl_Num] = 0;
+        break;
+    }
+}
+
+/* Second-flash branch gate: sast_now == 0 && flag2 == 0 && sa_gauge_flash != 0. */
+static s8 spg_second_flash_gate(s8 Spg_Num) {
+    if (sast_now[Spg_Num] != 0) {
+        return 0;
+    }
+
+    if (spg_dat[Spg_Num].flag2 != 0) {
+        return 0;
+    }
+
+    return sa_gauge_flash[Spg_Num] != 0;
+}
+
+/* Full-stock gate: store == store_max && max_old == 0 && max == 0. */
+static s8 spg_full_store_max_gate(s8 Spg_Num) {
+    if (plw[Spg_Num].sa->store != plw[Spg_Num].sa->store_max) {
+        return 0;
+    }
+
+    if (spg_dat[Spg_Num].max_old != 0) {
+        return 0;
+    }
+
+    return spg_dat[Spg_Num].max == 0;
+}
+
+/* Flash-ex branch body (first branch of spgauge_control). */
+static void spg_flash_ex_branch(s8 Spg_Num) {
+    spgauge_sound_request(Spg_Num);
+
+    if (Conclusion_Flag != 0) {
+        spg_dat[Spg_Num].sa_mukou = 1;
+    }
+
+    spg_dat[Spg_Num].max = 0;
+    spg_dat[Spg_Num].max_rno = 0;
+    spg_dat[Spg_Num].flag = 1;
+    spg_dat[Spg_Num].flag2 = 1;
+    spg_dat[Spg_Num].time_rno = 0;
+    spg_dat[Spg_Num].timer2 = 2;
+    spg_dat[Spg_Num].kind = 0;
+    spg_dat[Spg_Num].no_chgcol = 0;
+    spg_dat[Spg_Num].ex_flag = 1;
+    spg_dat[Spg_Num].timer = 16;
+    sa_gauge_flash[Spg_Num] &= ~2;
+}
+
+/* ok/mp sub-branch of the second-flash branch. */
+static void spg_sA_ok_mp_branch(s8 Spg_Num) {
+    spg_dat[Spg_Num].sa_flag = 1;
+    spg_dat[Spg_Num].timer = 51;
+
+    if (Conclusion_Flag != 0) {
+        if ((spg_dat[Spg_Num].time) == 1) {
+            spg_dat[Spg_Num].time_no_clear = 1;
+        }
+
+        if (My_char[Spg_Num] == CHAR_GILL && (plw[Spg_Num].sa->ok == -1)) {
+            spg_dat[Spg_Num].sa_mukou = 0;
+        } else {
+            spg_dat[Spg_Num].sa_mukou = 1;
+        }
+    }
+
+    sa_gauge_flash[Spg_Num] &= ~4;
+}
+
+/* Second-flash branch body (second branch of spgauge_control). */
+static void spg_second_flash_branch(s8 Spg_Num) {
+    spgauge_sound_request(Spg_Num);
+
+    if (super_arts[Spg_Num].gt2 == 1) {
+        spg_dat[Spg_Num].time = 1;
+        time_flag[Spg_Num] = 1;
+    } else {
+        spg_dat[Spg_Num].time = 0;
+        time_flag[Spg_Num] = 0;
+    }
+
+    if (spg_full_store_max_gate(Spg_Num)) {
+        spg_dat[Spg_Num].max = 1;
+    } else {
+        spg_dat[Spg_Num].max = 0;
+    }
+
+    spg_dat[Spg_Num].flag = 1;
+    spg_dat[Spg_Num].flag2 = 1;
+    spg_dat[Spg_Num].max_rno = 0;
+    spg_dat[Spg_Num].time_rno = 0;
+    spg_dat[Spg_Num].timer2 = 2;
+    spg_dat[Spg_Num].kind = 0;
+    spg_dat[Spg_Num].no_chgcol = 0;
+
+    if (plw[Spg_Num].sa->ok == -1 || plw[Spg_Num].sa->mp == -1) {
+        spg_sA_ok_mp_branch(Spg_Num);
+    } else {
+        spg_dat[Spg_Num].timer = 25;
+        sa_gauge_flash[Spg_Num] &= ~1;
+    }
+}
+
+/* Colour-change gate: (ex != 0 || ex_flag == 1 || sa_flag == 1) && !Game_pause. */
+static s8 spg_color_chg_gate(s8 Spg_Num) {
+    if (Game_pause) {
+        return 0;
+    }
+
+    if (plw[Spg_Num].sa->ex != 0) {
+        return 1;
+    }
+
+    if (spg_dat[Spg_Num].ex_flag == 1) {
+        return 1;
+    }
+
+    return spg_dat[Spg_Num].sa_flag == 1;
+}
+
+/* Gauge refresh gate: max2 != 1 && max == 0 && flag == 0 && max_old == 0 && time_no_clear == 0. */
+static s8 spg_trans_gate(s8 Spg_Num) {
+    if (max2[Spg_Num] == 1) {
+        return 0;
+    }
+
+    if (spg_dat[Spg_Num].max != 0) {
+        return 0;
+    }
+
+    if (spg_dat[Spg_Num].flag == 0) {
+        return 0;
+    }
+
+    if (spg_dat[Spg_Num].max_old != 0) {
+        return 0;
+    }
+
+    return spg_dat[Spg_Num].time_no_clear == 0;
+}
+
+/* Gauge sync tail of spgauge_control. */
+static void spg_gauge_sync(s8 Spg_Num) {
+    if (spg_dat[Spg_Num].current_spg != plw[Spg_Num].sa->gauge.s.h || spg_dat[Spg_Num].max != 0) {
+        if (spg_dat[Spg_Num].max) {
+            spg_dat[Spg_Num].current_spg = spg_dat[Spg_Num].spg_dotlen;
+        } else {
+            spg_dat[Spg_Num].current_spg = plw[Spg_Num].sa->gauge.s.h;
+        }
+
+        if (spg_trans_gate(Spg_Num)) {
+            sa_gauge_trans(Spg_Num);
+        }
+    }
+}
+
+/* Arcade-balance wipe gate: ArcadeBalance_IsEnabled() && Exec_Wipe != 0 && Exec_Wipe_F == 0. */
+static s8 spg_wipe_balance_gate(void) {
+    if (!ArcadeBalance_IsEnabled()) {
+        return 0;
+    }
+
+    return Exec_Wipe != 0 && Exec_Wipe_F == 0;
+}
+
+/* Wipe-frame gauge restore for one player. */
+static void spg_wipe_restore_player(s8 pl) {
+    if (spg_dat[pl].time == 1 && time_clear[pl] == 1) {
+        plw[pl].sa->gauge.s.h = plw[pl].sa->bacckup_g_h;
+        spg_dat[pl].current_spg = plw[pl].sa->gauge.s.h;
+    }
+}
+
+/* Wipe-start meter clear for one player. */
+static void spg_wipe_player_clear(s8 pl) {
+    if (spg_dat[pl].time == 1 && time_clear[pl] == 1) {
+        if (spg_dat[pl].time_no_clear == 0) {
+            spgauge_work_clear(pl);
+
+            if (pl == 0) {
+                sc_clear(1, 25, 4, 26);
+            } else {
+                sc_clear(43, 25, 46, 26);
+            }
+
+            sast_color_chenge(pl);
+            spgauge_wipe_write(pl);
+        } else {
+            satime_ko_after_clear(pl);
+        }
+    }
+}
+
+/* Idle-path meter bookkeeping for one player. */
+static void spg_wipe_idle_player(s8 pl) {
+    if (spg_dat[pl].time_no_clear == 1 || plw[pl].sa->ok == -1) {
+        plw[pl].sa->ok = 0;
+        time_clear[pl] = 1;
+        spg_dat[pl].spg_level = plw[pl].sa->store;
+    }
+}
+
+/* sa_moji_trans kind 0 body. */
+static void sa_moji_kind0(s8 Stpl_Num, s8 OnOff) {
+    if (OnOff) {
+        spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
+        sa_gauge_trans(Stpl_Num);
+        max_mark_write(Stpl_Num, spg_dat[Stpl_Num].spg_len, spg_dat[Stpl_Num].mchar, spg_dat[Stpl_Num].mass_len);
+        return;
+    }
+
+    if (max2[Stpl_Num] == 0) {
+        sa_gauge_trans(Stpl_Num);
+    }
+}
+
+/* sa_moji_trans kind 1 body (both players). */
+static void sa_moji_kind1(s8 Stpl_Num, s8 OnOff) {
+    if (Stpl_Num == 0) {
+        if (OnOff) {
+            scfont_sqput2(1, 25, 11, 0, 2, sa_time_data_tbl[time_num][0], 0, 4, 2);
+            scfont_sqput2(1, 27, 11, 0, 0, 13, 12, 2, 1);
+            return;
+        }
+
+        sc_clear(1, 25, 4, 26);
+        sc_clear(1, 27, 2, 27);
+        return;
+    }
+
+    if (OnOff) {
+        scfont_sqput2(43, 25, 11, 0, 2, sa_time_data_tbl[time_num][1], 0, 4, 2);
+        scfont_sqput2(45, 27, 11, 0, 0, 14, 8, 2, 1);
+        return;
+    }
+
+    sc_clear(43, 25, 46, 26);
+    sc_clear(45, 27, 46, 27);
+}
+
+/* sagauge p1 paint gate: max == 1 || max_old == 1 || spg_level == spg_maxlevel. */
+static s8 sagauge_p1_max_gate(void) {
+    if (spg_dat[1].max == 1) {
+        return 1;
+    }
+
+    if (spg_dat[1].max_old == 1) {
+        return 1;
+    }
+
+    return spg_dat[1].spg_level == spg_dat[1].spg_maxlevel;
+}
+
 void spgauge_cont_init() {
     s8 lpy;
 
     Sa_frame_Clear();
 
     for (lpy = 0; lpy < 2; lpy++) {
-        spg_dat[lpy].current_spg = 0;
-        spg_dat[lpy].old_spg = 0;
-        spg_dat[lpy].spgtbl_ptr = spgauge_puttbl[lpy];
-        spg_dat[lpy].spg_level = 0;
-        spg_dat[lpy].spg_maxlevel = super_arts[lpy].store_max;
-        spg_dat[lpy].spg_len = super_arts[lpy].gauge_len / 8;
-        spg_dat[lpy].spg_dotlen = super_arts[lpy].gauge_len;
-        spg_dat[lpy].flag = 0;
-        spg_dat[lpy].flag2 = 0;
-        spg_dat[lpy].level_flag = 0;
-        spg_dat[lpy].timer = 51;
-        spg_dat[lpy].timer2 = 2;
-        spg_dat[lpy].kind = 0;
-        spg_dat[lpy].max = 0;
-        spg_dat[lpy].max_old = 0;
-        spg_dat[lpy].max_rno = 0;
-        spg_dat[lpy].time_rno = 0;
-        spg_dat[lpy].gauge_flash_time = 2;
-        spg_dat[lpy].gauge_flash_col = 0;
-        spg_dat[lpy].sa_flag = 0;
-        spg_dat[lpy].ex_flag = 0;
-        spg_dat[lpy].no_chgcol = 0;
-        spg_dat[lpy].time_no_clear = 0;
-        spg_dat[lpy].sa_mukou = 0;
-        sa_gauge_flash[lpy] = 0;
-        spg_dat[lpy].spgptbl_ptr = spgauge_postbl[lpy];
-
-        if (super_arts[lpy].gauge_type == 1) {
-            spg_dat[lpy].time = 1;
-            time_flag[lpy] = 1;
-        } else {
-            spg_dat[lpy].time = 0;
-            time_flag[lpy] = 0;
-        }
-
-        spg_dat[lpy].mass_len = spg_dat[lpy].spg_len - 5;
-
-        if (spg_dat[lpy].spg_len & 1) {
-            spg_dat[lpy].mchar = 5;
-        } else {
-            spg_dat[lpy].mass_len = spg_dat[lpy].mass_len - 1;
-            spg_dat[lpy].mchar = 6;
-        }
-
-        spg_dat[lpy].mass_len /= 2;
-        time_operate[lpy] = 0;
-        sast_now[lpy] = 0;
-        max2[lpy] = 0;
-        max_rno2[lpy] = 0;
+        spg_dat_player_reset(lpy, 0);
     }
 
     spg_dat[0].spgcol_number = 17;
@@ -141,56 +795,7 @@ void spgauge_cont_demo_init() {
     Sa_frame_Clear();
 
     for (lpy = 0; lpy < 2; lpy++) {
-        demo_set_sa_full(&super_arts[lpy]);
-        spg_dat[lpy].current_spg = super_arts[lpy].gauge_len;
-        spg_dat[lpy].old_spg = super_arts[lpy].gauge_len;
-        spg_dat[lpy].spgtbl_ptr = spgauge_puttbl[lpy];
-        spg_dat[lpy].spg_level = super_arts[lpy].store;
-        spg_dat[lpy].spg_maxlevel = super_arts[lpy].store_max;
-        spg_dat[lpy].spg_len = super_arts[lpy].gauge_len / 8;
-        spg_dat[lpy].spg_dotlen = super_arts[lpy].gauge_len;
-        spg_dat[lpy].flag = 1;
-        spg_dat[lpy].flag2 = 0;
-        spg_dat[lpy].level_flag = 0;
-        spg_dat[lpy].timer = 51;
-        spg_dat[lpy].timer2 = 2;
-        spg_dat[lpy].kind = 1;
-        spg_dat[lpy].max = 0;
-        spg_dat[lpy].max_old = 1;
-        spg_dat[lpy].max_rno = 2;
-        spg_dat[lpy].time_rno = 5;
-        spg_dat[lpy].gauge_flash_time = 2;
-        spg_dat[lpy].gauge_flash_col = 0;
-        spg_dat[lpy].sa_flag = 0;
-        spg_dat[lpy].ex_flag = 0;
-        spg_dat[lpy].no_chgcol = 0;
-        spg_dat[lpy].time_no_clear = 0;
-        spg_dat[lpy].sa_mukou = 0;
-        sa_gauge_flash[lpy] = 0;
-        spg_dat[lpy].spgptbl_ptr = spgauge_postbl[lpy];
-
-        if (super_arts[lpy].gauge_type == 1) {
-            spg_dat[lpy].time = 1;
-            time_flag[lpy] = 1;
-        } else {
-            spg_dat[lpy].time = 0;
-            time_flag[lpy] = 0;
-        }
-
-        spg_dat[lpy].mass_len = spg_dat[lpy].spg_len - 5;
-
-        if (spg_dat[lpy].spg_len & 1) {
-            spg_dat[lpy].mchar = 5;
-        } else {
-            spg_dat[lpy].mass_len = spg_dat[lpy].mass_len - 1;
-            spg_dat[lpy].mchar = 6;
-        }
-
-        spg_dat[lpy].mass_len /= 2;
-        time_operate[lpy] = 0;
-        sast_now[lpy] = 0;
-        max2[lpy] = 0;
-        max_rno2[lpy] = 0;
+        spg_dat_player_reset(lpy, 1);
     }
 
     spg_dat[0].spgcol_number = 17;
@@ -254,70 +859,9 @@ void sag_bug_fix(s32 side) {
 
 void spgauge_control(s8 Spg_Num) {
     if (sa_gauge_flash[Spg_Num] != 0 && plw[Spg_Num].sa->ex == -1) {
-        spgauge_sound_request(Spg_Num);
-
-        if (Conclusion_Flag != 0) {
-            spg_dat[Spg_Num].sa_mukou = 1;
-        }
-
-        spg_dat[Spg_Num].max = 0;
-        spg_dat[Spg_Num].max_rno = 0;
-        spg_dat[Spg_Num].flag = 1;
-        spg_dat[Spg_Num].flag2 = 1;
-        spg_dat[Spg_Num].time_rno = 0;
-        spg_dat[Spg_Num].timer2 = 2;
-        spg_dat[Spg_Num].kind = 0;
-        spg_dat[Spg_Num].no_chgcol = 0;
-        spg_dat[Spg_Num].ex_flag = 1;
-        spg_dat[Spg_Num].timer = 16;
-        sa_gauge_flash[Spg_Num] &= ~2;
-    } else if (sast_now[Spg_Num] == 0 && spg_dat[Spg_Num].flag2 == 0 && sa_gauge_flash[Spg_Num] != 0) {
-        spgauge_sound_request(Spg_Num);
-
-        if (super_arts[Spg_Num].gt2 == 1) {
-            spg_dat[Spg_Num].time = 1;
-            time_flag[Spg_Num] = 1;
-        } else {
-            spg_dat[Spg_Num].time = 0;
-            time_flag[Spg_Num] = 0;
-        }
-
-        if (plw[Spg_Num].sa->store == plw[Spg_Num].sa->store_max && spg_dat[Spg_Num].max_old == 0 &&
-            spg_dat[Spg_Num].max == 0) {
-            spg_dat[Spg_Num].max = 1;
-        } else {
-            spg_dat[Spg_Num].max = 0;
-        }
-
-        spg_dat[Spg_Num].flag = 1;
-        spg_dat[Spg_Num].flag2 = 1;
-        spg_dat[Spg_Num].max_rno = 0;
-        spg_dat[Spg_Num].time_rno = 0;
-        spg_dat[Spg_Num].timer2 = 2;
-        spg_dat[Spg_Num].kind = 0;
-        spg_dat[Spg_Num].no_chgcol = 0;
-
-        if (plw[Spg_Num].sa->ok == -1 || plw[Spg_Num].sa->mp == -1) {
-            spg_dat[Spg_Num].sa_flag = 1;
-            spg_dat[Spg_Num].timer = 51;
-
-            if (Conclusion_Flag != 0) {
-                if ((spg_dat[Spg_Num].time) == 1) {
-                    spg_dat[Spg_Num].time_no_clear = 1;
-                }
-
-                if (My_char[Spg_Num] == CHAR_GILL && (plw[Spg_Num].sa->ok == -1)) {
-                    spg_dat[Spg_Num].sa_mukou = 0;
-                } else {
-                    spg_dat[Spg_Num].sa_mukou = 1;
-                }
-            }
-
-            sa_gauge_flash[Spg_Num] &= ~4;
-        } else {
-            spg_dat[Spg_Num].timer = 25;
-            sa_gauge_flash[Spg_Num] &= ~1;
-        }
+        spg_flash_ex_branch(Spg_Num);
+    } else if (spg_second_flash_gate(Spg_Num)) {
+        spg_second_flash_branch(Spg_Num);
     }
 
     if (spg_dat[Spg_Num].max) {
@@ -326,88 +870,41 @@ void spgauge_control(s8 Spg_Num) {
         sast_control(Spg_Num);
     }
 
-    if ((plw[Spg_Num].sa->ex != 0 || spg_dat[Spg_Num].ex_flag == 1 || spg_dat[Spg_Num].sa_flag == 1) &&
-        !Game_pause) {
+    if (spg_color_chg_gate(Spg_Num)) {
         sagauge_color_chenge(Spg_Num);
     }
 
-    if (spg_dat[Spg_Num].current_spg != plw[Spg_Num].sa->gauge.s.h || spg_dat[Spg_Num].max != 0) {
-        if (spg_dat[Spg_Num].max) {
-            spg_dat[Spg_Num].current_spg = spg_dat[Spg_Num].spg_dotlen;
-        } else {
-            spg_dat[Spg_Num].current_spg = plw[Spg_Num].sa->gauge.s.h;
-        }
-
-        if (max2[Spg_Num] != 1 && spg_dat[Spg_Num].max == 0 && spg_dat[Spg_Num].flag == 0 &&
-            spg_dat[Spg_Num].max_old == 0 && spg_dat[Spg_Num].time_no_clear == 0) {
-            sa_gauge_trans(Spg_Num);
-        }
-    }
+    spg_gauge_sync(Spg_Num);
 }
 
 void wipe_check() { // 🟡 CPS3 clears an active timer-SA meter at wipe start
-    if (Old_Stop_SG) {
-        if (ArcadeBalance_IsEnabled() && Exec_Wipe != 0 && Exec_Wipe_F == 0) {
-            // Stop_SG is raised one frame before WipeOut advances; CPS3 clears on that first wipe frame.
-            if (spg_dat[0].time == 1 && time_clear[0] == 1) {
-                plw[0].sa->gauge.s.h = plw[0].sa->bacckup_g_h;
-                spg_dat[0].current_spg = plw[0].sa->gauge.s.h;
-            }
-
-            if (spg_dat[1].time == 1 && time_clear[1] == 1) {
-                plw[1].sa->gauge.s.h = plw[1].sa->bacckup_g_h;
-                spg_dat[1].current_spg = plw[1].sa->gauge.s.h;
-            }
-
-            // Preserve the pending post-wipe UI cleanup while remembering that the meter state is committed.
-            Exec_Wipe_F = -1;
-        }
-
-        if (Exec_Wipe != 0) {
-            return;
-        }
-
-        if (Exec_Wipe_F == 1) {
-            return;
-        }
-
-        Exec_Wipe_F = 1;
-
-        if (spg_dat[0].time == 1 && time_clear[0] == 1) {
-            if (spg_dat[0].time_no_clear == 0) {
-                spgauge_work_clear(0);
-                sc_clear(1, 25, 4, 26);
-                sast_color_chenge(0);
-                spgauge_wipe_write(0);
-            } else {
-                satime_ko_after_clear(0);
-            }
-        }
-
-        if (spg_dat[1].time == 1 && time_clear[1] == 1) {
-            if (spg_dat[1].time_no_clear == 0) {
-                spgauge_work_clear(1);
-                sc_clear(43, 25, 46, 26);
-                sast_color_chenge(1);
-                spgauge_wipe_write(1);
-            } else {
-                satime_ko_after_clear(1);
-            }
-        }
-
-    } else {
-        if (spg_dat[0].time_no_clear == 1 || plw[0].sa->ok == -1) {
-            plw[0].sa->ok = 0;
-            time_clear[0] = 1;
-            spg_dat[0].spg_level = plw[0].sa->store;
-        }
-
-        if (spg_dat[1].time_no_clear == 1 || plw[1].sa->ok == -1) {
-            plw[1].sa->ok = 0;
-            time_clear[1] = 1;
-            spg_dat[1].spg_level = plw[1].sa->store;
-        }
+    if (!Old_Stop_SG) {
+        spg_wipe_idle_player(0);
+        spg_wipe_idle_player(1);
+        return;
     }
+
+    if (spg_wipe_balance_gate()) {
+        // Stop_SG is raised one frame before WipeOut advances; CPS3 clears on that first wipe frame.
+        spg_wipe_restore_player(0);
+        spg_wipe_restore_player(1);
+
+        // Preserve the pending post-wipe UI cleanup while remembering that the meter state is committed.
+        Exec_Wipe_F = -1;
+    }
+
+    if (Exec_Wipe != 0) {
+        return;
+    }
+
+    if (Exec_Wipe_F == 1) {
+        return;
+    }
+
+    Exec_Wipe_F = 1;
+
+    spg_wipe_player_clear(0);
+    spg_wipe_player_clear(1);
 }
 
 void satime_ko_after_clear(s8 Stpl_Num) {
@@ -440,11 +937,11 @@ void sa_time_moji_send() {
         return;
     }
 
-    if (time_flag[0] == 1 && time_operate[0] == 1) {
+    if (sa_time_player_active(0)) {
         scfont_sqput2(1, 25, 11, 0, 2, sa_time_data_tbl[time_num][0], 0, 4, 2);
     }
 
-    if (time_flag[1] == 1 && time_operate[1] == 1) {
+    if (sa_time_player_active(1)) {
         scfont_sqput2(43, 25, 11, 0, 2, sa_time_data_tbl[time_num][1], 0, 4, 2);
     }
 
@@ -514,310 +1011,35 @@ void sast_control(s8 Stpl_Num) {
     sast_now[Stpl_Num] = 1;
 
     if (spg_dat[Stpl_Num].time) {
-        switch (spg_dat[Stpl_Num].time_rno) {
-        case 0:
-            if (plw[Stpl_Num].sa->ok == -1) {
-                spg_dat[Stpl_Num].time_rno = 1;
-            } else {
-                if (plw[Stpl_Num].sa->store > spg_dat[Stpl_Num].spg_level) {
-                    spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
-                    sa_gauge_trans(Stpl_Num);
-                    spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
-                    sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
-                }
-
-                spg_dat[Stpl_Num].time_rno = 3;
-                goto case_3;
-            }
-
-            /* fallthrough */
-
-        case 1:
-            spg_dat[Stpl_Num].timer--;
-
-            if ((!spg_dat[Stpl_Num].sa_mukou || spg_dat[Stpl_Num].timer != 0) &&
-                (spg_dat[Stpl_Num].spg_level == plw[Stpl_Num].sa->store)) {
-                spg_dat[Stpl_Num].timer2--;
-
-                if (spg_dat[Stpl_Num].kind == 0) {
-                    if (spg_dat[Stpl_Num].timer2 == 0) {
-                        sa_stock_trans(spg_dat[Stpl_Num].spg_level, 0, Stpl_Num);
-                        sa_waku_trans(Stpl_Num, 0);
-                        spg_dat[Stpl_Num].kind = 1;
-                        spg_dat[Stpl_Num].timer2 = 2;
-                    }
-                } else if (spg_dat[Stpl_Num].timer2 == 0) {
-                    sa_stock_trans(spg_dat[Stpl_Num].spg_level, 1, Stpl_Num);
-                    sa_waku_trans(Stpl_Num, 1);
-                    spg_dat[Stpl_Num].kind = 0;
-                    spg_dat[Stpl_Num].timer2 = 2;
-                }
-
-                return;
-            }
-
-            if (spg_dat[Stpl_Num].sa_flag != 0 && spg_dat[Stpl_Num].sa_mukou == 0) {
-                sa_waku_trans(Stpl_Num, 1);
-                sa_moji_trans(Stpl_Num, 1, 1);
-                time_operate[Stpl_Num] = 1;
-                sast_color_chenge(Stpl_Num);
-                spg_dat[Stpl_Num].time_rno = 2;
-                spg_dat[Stpl_Num].no_chgcol = 1;
-
-                spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
-                sa_gauge_trans(Stpl_Num);
-                return;
-            }
-
-            goto jump;
-
-        case 2:
-            if (spg_dat[Stpl_Num].current_spg > 0 && plw[Stpl_Num].sa->ok == -1) {
-                if (spg_dat[Stpl_Num].current_spg != spg_dat[Stpl_Num].old_spg) {
-                    sa_gauge_trans(Stpl_Num);
-                }
-
-                spg_dat[Stpl_Num].old_spg = spg_dat[Stpl_Num].current_spg;
-            } else {
-                spg_dat[Stpl_Num].time_rno = 4;
-            }
-
-            return;
-
-        case 3:
-        case_3:
-            spg_dat[Stpl_Num].timer--;
-
-            if (spg_dat[Stpl_Num].timer) {
-                spg_dat[Stpl_Num].timer2--;
-
-                if (spg_dat[Stpl_Num].kind == 0) {
-                    if (spg_dat[Stpl_Num].timer2 == 0) {
-                        sa_stock_trans(spg_dat[Stpl_Num].spg_level, 0, Stpl_Num);
-                        sa_waku_trans(Stpl_Num, 0);
-                        spg_dat[Stpl_Num].kind = 1;
-                        spg_dat[Stpl_Num].timer2 = 2;
-                    }
-                } else {
-                    if (spg_dat[Stpl_Num].timer2 == 0) {
-                        sa_stock_trans(spg_dat[Stpl_Num].spg_level, 1, Stpl_Num);
-                        sa_waku_trans(Stpl_Num, 1);
-                        spg_dat[Stpl_Num].kind = 0;
-                        spg_dat[Stpl_Num].timer2 = 2;
-                    }
-                }
-
-                return;
-            }
-
-            if ((spg_dat[Stpl_Num].ex_flag == 1 && omop_use_ex_gauge_ix[Stpl_Num] == 0) &&
-                (spg_dat[Stpl_Num].max_old == 1 || max_rno2[Stpl_Num] == 1)) {
-                break;
-            }
-
-            if (plw[Stpl_Num].sa->store == plw[Stpl_Num].sa->store_max) {
-                max2[Stpl_Num] = 1;
-            }
-
-            if (spg_dat[Stpl_Num].sa_mukou == 1) {
-                max2[Stpl_Num] = 0;
-            }
-
-            spg_dat[Stpl_Num].time_rno = 4;
-            /* fallthrough */
-
-        case 4:
-            if (spg_dat[Stpl_Num].sa_mukou == 0) {
-                sa_moji_trans(Stpl_Num, 1, 0);
-                spg_dat[Stpl_Num].max_old = 0;
-            }
-
-        jump:
-            time_operate[Stpl_Num] = 0;
-            sast_color_chenge(Stpl_Num);
-            spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
-            sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
-            sa_waku_trans(Stpl_Num, col);
-
-            if (max2[Stpl_Num] == 0 && spg_dat[Stpl_Num].sa_mukou == 0) {
-                sa_gauge_trans(Stpl_Num);
-            }
-
-            spg_dat[Stpl_Num].flag = 0;
-            spg_dat[Stpl_Num].time_rno = 5;
-            spg_dat[Stpl_Num].max_rno = 0;
-            spg_dat[Stpl_Num].sa_flag = 0;
-            spg_dat[Stpl_Num].ex_flag = 0;
-            spg_dat[Stpl_Num].no_chgcol = 0;
-            spg_dat[Stpl_Num].sa_mukou = 0;
-
-            spg_dat[Stpl_Num].flag2 = 0;
-            sast_now[Stpl_Num] = 0;
-            return;
-
-        default:
-        case 5:
-            sast_now[Stpl_Num] = 0;
-            return;
-        }
-
-        sast_color_chenge(Stpl_Num);
-        sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
-        sa_waku_trans(Stpl_Num, col);
-
-        spg_dat[Stpl_Num].flag = 1;
-        spg_dat[Stpl_Num].time_rno = 5;
-        spg_dat[Stpl_Num].max_old = 1;
-        spg_dat[Stpl_Num].max_rno = 2;
-        spg_dat[Stpl_Num].sa_flag = 0;
-        spg_dat[Stpl_Num].ex_flag = 0;
-        spg_dat[Stpl_Num].no_chgcol = 0;
-        spg_dat[Stpl_Num].sa_mukou = 0;
-        spg_dat[Stpl_Num].flag2 = 0;
-        max2[Stpl_Num] = 0;
-        max_rno2[Stpl_Num] = 0;
-        sast_now[Stpl_Num] = 0;
+        sast_time_branch(Stpl_Num);
         return;
     }
 
-    switch (spg_dat[Stpl_Num].max_rno) {
-    case 0:
-        if (plw[Stpl_Num].sa->store > spg_dat[Stpl_Num].spg_level) {
-            spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
-            sa_gauge_trans(Stpl_Num);
-            spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
-            sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
-        }
-
-        spg_dat[Stpl_Num].max_rno = 1;
-        /* fallthrough */
-
-    case 1:
-        spg_dat[Stpl_Num].timer--;
-
-        if (spg_dat[Stpl_Num].timer) {
-            spg_dat[Stpl_Num].timer2--;
-
-            if (spg_dat[Stpl_Num].kind == 0) {
-                if (spg_dat[Stpl_Num].timer2 == 0) {
-                    sa_stock_trans(spg_dat[Stpl_Num].spg_level, 0, Stpl_Num);
-                    sa_waku_trans(Stpl_Num, 0);
-                    spg_dat[Stpl_Num].kind = 1;
-                    spg_dat[Stpl_Num].timer2 = 2;
-                }
-            } else if (spg_dat[Stpl_Num].timer2 == 0) {
-                sa_stock_trans(spg_dat[Stpl_Num].spg_level, 1, Stpl_Num);
-                sa_waku_trans(Stpl_Num, 1);
-                spg_dat[Stpl_Num].kind = 0;
-                spg_dat[Stpl_Num].timer2 = 2;
-            }
-
-            return;
-        }
-
-        if (plw[Stpl_Num].sa->store == plw[Stpl_Num].sa->store_max) {
-            max2[Stpl_Num] = 1;
-        }
-
-        if (spg_dat[Stpl_Num].sa_mukou == 1) {
-            max2[Stpl_Num] = 0;
-        }
-
-        if ((spg_dat[Stpl_Num].ex_flag == 1 && omop_use_ex_gauge_ix[Stpl_Num] == 0) &&
-            (spg_dat[Stpl_Num].max_old == 1 || max_rno2[Stpl_Num] == 1)) {
-            break;
-        }
-
-        if (spg_dat[Stpl_Num].max_old != 0 && spg_dat[Stpl_Num].sa_mukou == 0) {
-            sa_moji_trans(Stpl_Num, 0, 0);
-            spg_dat[Stpl_Num].max_old = 0;
-        }
-
-        sast_color_chenge(Stpl_Num);
-        spg_dat[Stpl_Num].spg_level = plw[Stpl_Num].sa->store;
-        sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
-        sa_waku_trans(Stpl_Num, col);
-
-        if (max2[Stpl_Num] == 0 && spg_dat[Stpl_Num].max_old == 0 && spg_dat[Stpl_Num].sa_mukou == 0) {
-            sa_gauge_trans(Stpl_Num);
-        }
-
-        spg_dat[Stpl_Num].flag = 0;
-        spg_dat[Stpl_Num].max_rno = 2;
-        spg_dat[Stpl_Num].sa_flag = 0;
-        spg_dat[Stpl_Num].ex_flag = 0;
-        spg_dat[Stpl_Num].sa_mukou = 0;
-
-        spg_dat[Stpl_Num].flag2 = 0;
-        sast_now[Stpl_Num] = 0;
-        /* fallthrough */
-
-    default:
-    case 2:
-        sast_now[Stpl_Num] = 0;
-        return;
-    }
-
-    sast_color_chenge(Stpl_Num);
-    sa_stock_trans(spg_dat[Stpl_Num].spg_level, col, Stpl_Num);
-    sa_waku_trans(Stpl_Num, col);
-
-    spg_dat[Stpl_Num].flag = 1;
-    spg_dat[Stpl_Num].max_old = 1;
-    spg_dat[Stpl_Num].max_rno = 2;
-    spg_dat[Stpl_Num].sa_flag = 0;
-    spg_dat[Stpl_Num].ex_flag = 0;
-    spg_dat[Stpl_Num].sa_mukou = 0;
-    spg_dat[Stpl_Num].flag2 = 0;
-
-    max2[Stpl_Num] = 0;
-    max_rno2[Stpl_Num] = 0;
-    sast_now[Stpl_Num] = 0;
+    sast_max_branch(Stpl_Num);
 }
 
 void sast_color_chenge(s8 Stpl_Num) {
     if (plw[Stpl_Num].sa->gauge_type == 1 && plw[Stpl_Num].sa->ok == -1) {
         col = 1;
-
-        if (Stpl_Num == 0) {
-            spg_dat[0].spgcol_number = 14;
-        } else {
-            spg_dat[1].spgcol_number = 142;
-        }
-
+        spg_set_col_number(Stpl_Num, 14, 142);
         return;
-    } else if (plw[Stpl_Num].sa->store) {
-        col = 1;
-
-        if (Stpl_Num == 0) {
-            spg_dat[0].spgcol_number = 18;
-        } else {
-            spg_dat[1].spgcol_number = 146;
-        }
-    } else {
-        col = 0;
-
-        if (Stpl_Num == 0) {
-            spg_dat[0].spgcol_number = 17;
-        } else {
-            spg_dat[1].spgcol_number = 145;
-        }
     }
+
+    if (plw[Stpl_Num].sa->store) {
+        col = 1;
+        spg_set_col_number(Stpl_Num, 18, 146);
+        return;
+    }
+
+    col = 0;
+    spg_set_col_number(Stpl_Num, 17, 145);
 }
 
 void sa_color_chenge(s8 Stpl_Num) {
     if (spg_dat[Stpl_Num].kind) {
-        if (Stpl_Num == 0) {
-            spg_dat[0].spgcol_number = 18;
-        } else {
-            spg_dat[1].spgcol_number = 146;
-        }
+        spg_set_col_number(Stpl_Num, 18, 146);
     } else {
-        if (Stpl_Num == 0) {
-            spg_dat[0].spgcol_number = 17;
-        } else {
-            spg_dat[1].spgcol_number = 145;
-        }
+        spg_set_col_number(Stpl_Num, 17, 145);
     }
 }
 
@@ -836,7 +1058,7 @@ void sagauge_color_chenge(s8 Stpl_Num) {
 
     if (Stpl_Num == 0) {
         sq_paint_chenge(6, 26, spg_dat[0].spg_len, 1, sagauge_colchg_tbl[spg_dat[0].gauge_flash_col][0]);
-    } else if (spg_dat[1].max == 1 || spg_dat[1].max_old == 1 || spg_dat[1].spg_level == spg_dat[1].spg_maxlevel) {
+    } else if (sagauge_p1_max_gate()) {
         sq_paint_chenge(
             42 - spg_dat[1].spg_len, 26, spg_dat[1].mass_len, 1, sagauge_colchg_tbl[spg_dat[1].gauge_flash_col][1]);
         sq_paint_chenge(42 - spg_dat[1].spg_len + spg_dat[1].mass_len,
@@ -866,41 +1088,12 @@ void sagauge_color_chenge(s8 Stpl_Num) {
 void sa_moji_trans(s8 Stpl_Num, s8 Kind, s8 OnOff) {
     switch (Kind) {
     case 0:
-        if (OnOff) {
-            spg_dat[Stpl_Num].current_spg = spg_dat[Stpl_Num].spg_dotlen;
-            sa_gauge_trans(Stpl_Num);
-            max_mark_write(Stpl_Num, spg_dat[Stpl_Num].spg_len, spg_dat[Stpl_Num].mchar, spg_dat[Stpl_Num].mass_len);
-            break;
-        }
-
-        if (max2[Stpl_Num] == 0) {
-            sa_gauge_trans(Stpl_Num);
-        }
-
+        sa_moji_kind0(Stpl_Num, OnOff);
         break;
 
     default:
     case 1:
-        if (Stpl_Num == 0) {
-            if (OnOff) {
-                scfont_sqput2(1, 25, 11, 0, 2, sa_time_data_tbl[time_num][0], 0, 4, 2);
-                scfont_sqput2(1, 27, 11, 0, 0, 13, 12, 2, 1);
-                break;
-            }
-
-            sc_clear(1, 25, 4, 26);
-            sc_clear(1, 27, 2, 27);
-            break;
-        }
-
-        if (OnOff) {
-            scfont_sqput2(43, 25, 11, 0, 2, sa_time_data_tbl[time_num][1], 0, 4, 2);
-            scfont_sqput2(45, 27, 11, 0, 0, 14, 8, 2, 1);
-            break;
-        }
-
-        sc_clear(43, 25, 46, 26);
-        sc_clear(45, 27, 46, 27);
+        sa_moji_kind1(Stpl_Num, OnOff);
         break;
     }
 }
@@ -1026,55 +1219,7 @@ void sa_waku_trans(s8 Stpl_Num, s8 Spg_Col) {
 
 void tr_spgauge_cont_init(s8 pl) {
     Sa_frame_Clear2(pl);
-    spg_dat[pl].current_spg = 0;
-    spg_dat[pl].old_spg = 0;
-    spg_dat[pl].spgtbl_ptr = spgauge_puttbl[pl];
-    spg_dat[pl].spg_level = 0;
-    spg_dat[pl].spg_maxlevel = super_arts[pl].store_max;
-    spg_dat[pl].spg_len = super_arts[pl].gauge_len / 8;
-    spg_dat[pl].spg_dotlen = super_arts[pl].gauge_len;
-    spg_dat[pl].flag = 0;
-    spg_dat[pl].flag2 = 0;
-    spg_dat[pl].level_flag = 0;
-    spg_dat[pl].timer = 51;
-    spg_dat[pl].timer2 = 2;
-    spg_dat[pl].kind = 0;
-    spg_dat[pl].max = 0;
-    spg_dat[pl].max_old = 0;
-    spg_dat[pl].max_rno = 0;
-    spg_dat[pl].time_rno = 0;
-    spg_dat[pl].gauge_flash_time = 2;
-    spg_dat[pl].gauge_flash_col = 0;
-    spg_dat[pl].sa_flag = 0;
-    spg_dat[pl].ex_flag = 0;
-    spg_dat[pl].no_chgcol = 0;
-    spg_dat[pl].time_no_clear = 0;
-    spg_dat[pl].sa_mukou = 0;
-    sa_gauge_flash[pl] = 0;
-    spg_dat[pl].spgptbl_ptr = spgauge_postbl[pl];
-
-    if (super_arts[pl].gauge_type == 1) {
-        spg_dat[pl].time = 1;
-        time_flag[pl] = 1;
-    } else {
-        spg_dat[pl].time = 0;
-        time_flag[pl] = 0;
-    }
-
-    spg_dat[pl].mass_len = spg_dat[pl].spg_len - 5;
-
-    if (spg_dat[pl].spg_len & 1) {
-        spg_dat[pl].mchar = 5;
-    } else {
-        spg_dat[pl].mass_len = spg_dat[pl].mass_len - 1;
-        spg_dat[pl].mchar = 6;
-    }
-
-    spg_dat[pl].mass_len /= 2;
-    time_operate[pl] = 0;
-    sast_now[pl] = 0;
-    max2[pl] = 0;
-    max_rno2[pl] = 0;
+    spg_dat_player_reset(pl, 0);
 
     if (pl == 0) {
         spg_dat[0].spgcol_number = 17;
@@ -1096,56 +1241,7 @@ void tr_spgauge_cont_init(s8 pl) {
 
 void tr_spgauge_cont_init2(s8 pl) {
     Sa_frame_Clear2(pl);
-    demo_set_sa_full(&super_arts[pl]);
-    spg_dat[pl].current_spg = super_arts[pl].gauge_len;
-    spg_dat[pl].old_spg = super_arts[pl].gauge_len;
-    spg_dat[pl].spgtbl_ptr = spgauge_puttbl[pl];
-    spg_dat[pl].spg_level = super_arts[pl].store;
-    spg_dat[pl].spg_maxlevel = super_arts[pl].store_max;
-    spg_dat[pl].spg_len = super_arts[pl].gauge_len / 8;
-    spg_dat[pl].spg_dotlen = super_arts[pl].gauge_len;
-    spg_dat[pl].flag = 1;
-    spg_dat[pl].flag2 = 0;
-    spg_dat[pl].level_flag = 0;
-    spg_dat[pl].timer = 51;
-    spg_dat[pl].timer2 = 2;
-    spg_dat[pl].kind = 1;
-    spg_dat[pl].max = 0;
-    spg_dat[pl].max_old = 1;
-    spg_dat[pl].max_rno = 2;
-    spg_dat[pl].time_rno = 5;
-    spg_dat[pl].gauge_flash_time = 2;
-    spg_dat[pl].gauge_flash_col = 0;
-    spg_dat[pl].sa_flag = 0;
-    spg_dat[pl].ex_flag = 0;
-    spg_dat[pl].no_chgcol = 0;
-    spg_dat[pl].time_no_clear = 0;
-    spg_dat[pl].sa_mukou = 0;
-    sa_gauge_flash[pl] = 0;
-    spg_dat[pl].spgptbl_ptr = spgauge_postbl[pl];
-
-    if (super_arts[pl].gauge_type == 1) {
-        spg_dat[pl].time = 1;
-        time_flag[pl] = 1;
-    } else {
-        spg_dat[pl].time = 0;
-        time_flag[pl] = 0;
-    }
-
-    spg_dat[pl].mass_len = spg_dat[pl].spg_len - 5;
-
-    if (spg_dat[pl].spg_len & 1) {
-        spg_dat[pl].mchar = 5;
-    } else {
-        spg_dat[pl].mass_len = spg_dat[pl].mass_len - 1;
-        spg_dat[pl].mchar = 6;
-    }
-
-    spg_dat[pl].mass_len /= 2;
-    time_operate[pl] = 0;
-    sast_now[pl] = 0;
-    max2[pl] = 0;
-    max_rno2[pl] = 0;
+    spg_dat_player_reset(pl, 1);
 
     if (pl == 0) {
         spg_dat[0].spgcol_number = 17;
