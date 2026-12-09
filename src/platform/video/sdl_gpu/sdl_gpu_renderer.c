@@ -167,13 +167,46 @@ static const char* get_shader_entrypoint(SDL_GPUShaderFormat format) {
     }
 }
 
-static SDL_GPUShader* create_shader(
-    const char* filename, SDL_GPUDevice* device, SDL_GPUShaderStage stage, Uint32 num_samplers,
-    Uint32 num_uniform_buffers
-) {
+// Shader slots in load order; pipelines reference slots by name.
+typedef enum _ShaderSlot {
+    SHADER_VERTEX = 0,
+    SHADER_SOLID,
+    SHADER_DIRECT,
+    SHADER_PALETTE_4,
+    SHADER_PALETTE_8,
+    SHADER_SCREEN,
+    SHADER_SCANLINE,
+    SHADER_SLOT_COUNT
+} _ShaderSlot;
+
+typedef struct _ShaderSpec {
+    const char* filename;
+    SDL_GPUShaderStage stage;
+    Uint32 num_samplers;
+    Uint32 num_uniform_buffers;
+} _ShaderSpec;
+
+static const _ShaderSpec SHADER_SPECS[SHADER_SLOT_COUNT] = {
+    { "vert", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0 },
+    { "solid.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0 },
+    { "direct.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0 },
+    { "palette4.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 0 },
+    { "palette8.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 0 },
+    { "screen.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0 },
+    { "scanlines.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1 },
+};
+
+typedef struct _PipelineSpec {
+    Uint8 shader_slot;
+    SDL_GPUTextureFormat target_texture_format;
+    bool enable_depth;
+    bool enable_blend;
+} _PipelineSpec;
+
+static SDL_GPUShader* create_shader(SDL_GPUDevice* device, const _ShaderSpec* spec) {
     const char* base_path = SDL_GetBasePath();
     char* full_path = NULL;
-    SDL_asprintf(&full_path, "%s/shaders/sdlgpu/%s/%s", base_path, shader_format_path, filename);
+    SDL_asprintf(&full_path, "%s/shaders/sdlgpu/%s/%s", base_path, shader_format_path, spec->filename);
 
     size_t code_size = 0;
     const Uint8* code = SDL_LoadFile(full_path, &code_size);
@@ -193,11 +226,11 @@ static SDL_GPUShader* create_shader(
             .code_size = code_size,
             .entrypoint = shader_entrypoint,
             .format = shader_format,
-            .stage = stage,
-            .num_samplers = num_samplers,
+            .stage = spec->stage,
+            .num_samplers = spec->num_samplers,
             .num_storage_textures = 0,
             .num_storage_buffers = 0,
-            .num_uniform_buffers = num_uniform_buffers,
+            .num_uniform_buffers = spec->num_uniform_buffers,
         }
     );
 
@@ -206,14 +239,13 @@ static SDL_GPUShader* create_shader(
 }
 
 static SDL_GPUGraphicsPipeline* create_pipeline(
-    SDL_GPUDevice* device, SDL_GPUShader* vertex_shader, SDL_GPUShader* fragment_shader,
-    SDL_GPUTextureFormat target_texture_format, bool enable_depth, bool enable_blend
+    SDL_GPUDevice* device, SDL_GPUShader* const* shaders, const _PipelineSpec* spec
 ) {
     return SDL_CreateGPUGraphicsPipeline(
         device,
         &(SDL_GPUGraphicsPipelineCreateInfo) {
-            .vertex_shader = vertex_shader,
-            .fragment_shader = fragment_shader,
+            .vertex_shader = shaders[SHADER_VERTEX],
+            .fragment_shader = shaders[spec->shader_slot],
             .vertex_input_state = {
                 .vertex_buffer_descriptions = (SDL_GPUVertexBufferDescription[]) {{
                     .slot = 0,
@@ -246,15 +278,15 @@ static SDL_GPUGraphicsPipeline* create_pipeline(
             .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
             .depth_stencil_state = {
                 .compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
-                .enable_depth_test = enable_depth,
-                .enable_depth_write = enable_depth,
+                .enable_depth_test = spec->enable_depth,
+                .enable_depth_write = spec->enable_depth,
             },
             // .rasterizer_state = {
             //     .fill_mode = SDL_GPU_FILLMODE_LINE,
             // },
             .target_info = {
                 .color_target_descriptions = (SDL_GPUColorTargetDescription[]) {{
-                    .format = target_texture_format,
+                    .format = spec->target_texture_format,
                     .blend_state = {
                         .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
                         .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
@@ -262,12 +294,12 @@ static SDL_GPUGraphicsPipeline* create_pipeline(
                         .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
                         .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
                         .alpha_blend_op = SDL_GPU_BLENDOP_ADD,
-                        .enable_blend = enable_blend,
+                        .enable_blend = spec->enable_blend,
                     }
                 }},
                 .num_color_targets = 1,
                 .depth_stencil_format = depth_texture_format,
-                .has_depth_stencil_target = enable_depth,
+                .has_depth_stencil_target = spec->enable_depth,
             }
         }
     );
@@ -523,28 +555,15 @@ static void SDLGPURenderer_DrawSolidQuad(const Quad* quad, Uint32 color) {
     _quad->palette_index = -1;
 }
 
-static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info) {
-    // Init window and GPU device
+typedef struct _StaticUploads {
+    SDL_GPUTransferBuffer* index_transfer_buffer;
+    Uint32 index_buffer_size;
+    SDL_GPUTransferBuffer* screen_vertex_transfer_buffer;
+    Uint32 screen_vertex_buffer_size;
+} _StaticUploads;
 
-    window = SDL_CreateWindow(
-        init_info->app_name, init_info->window_width, init_info->window_height, init_info->window_flags
-    );
-
-    if (window == NULL) {
-        SDL_Log("Failed to create window: %s", SDL_GetError());
-        return NULL;
-    }
-
-    device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL, false, NULL);
-
-    if (device == NULL) {
-        SDL_Log("Failed to create GPU device: %s", SDL_GetError());
-        SDL_DestroyWindow(window);
-        return NULL;
-    }
-
-    SDL_ClaimWindowForGPUDevice(device, window);
-
+// Pick MAILBOX when the window supports it, else IMMEDIATE.
+static void setup_present_mode(void) {
     if (SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
         present_mode = SDL_GPU_PRESENTMODE_MAILBOX;
         SDL_Log("Using MAILBOX present mode");
@@ -552,63 +571,57 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
         present_mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
         SDL_Log("Using IMMEDIATE present mode");
     }
+}
 
-    if (!SDL_SetGPUSwapchainParameters(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, present_mode)) {
-        SDL_Log("Failed to set GPU swapchain parameters: %s", SDL_GetError());
-        SDL_ReleaseWindowFromGPUDevice(device, window);
-        SDL_DestroyGPUDevice(device);
-        SDL_DestroyWindow(window);
-        return NULL;
-    }
-
-    // Init common variables
-
+// Queue capacity, depth format and scanline strength.
+static void init_common_state(void) {
     arrsetcap(quads, QUADS_MAX);
     depth_texture_format = get_supported_depth_format(device);
     scanline_intensity = SDL_clamp((float)Config_GetInt(CFG_KEY_SCANLINES), 0.0f, 100.0f) / 100.0f;
+}
 
-    // Init shaders
-
+// Select the shader format, load every shader, build every pipeline.
+static void init_shaders(SDL_GPUTextureFormat swapchain_format) {
     shader_format = get_shader_format(device);
     shader_format_path = get_shader_format_path(shader_format);
     shader_entrypoint = get_shader_entrypoint(shader_format);
 
     SDL_Log("Using SDL GPU driver %s with shaders from %s", SDL_GetGPUDeviceDriver(device), shader_format_path);
 
-    SDL_GPUShader* vertex_shader = create_shader("vert", device, SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
-    SDL_GPUShader* solid_fragment_shader = create_shader("solid.frag", device, SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
-    SDL_GPUShader* direct_fragment_shader = create_shader("direct.frag", device, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
-    SDL_GPUShader* palette_4_fragment_shader =
-        create_shader("palette4.frag", device, SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 0);
-    SDL_GPUShader* palette_8_fragment_shader =
-        create_shader("palette8.frag", device, SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 0);
-    SDL_GPUShader* screen_fragment_shader = create_shader("screen.frag", device, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
-    SDL_GPUShader* scanline_fragment_shader =
-        create_shader("scanlines.frag", device, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+    SDL_GPUShader* shaders[SHADER_SLOT_COUNT];
 
-    const SDL_GPUTextureFormat swapchain_texture_format = SDL_GetGPUSwapchainTextureFormat(device, window);
+    for (int slot = 0; slot < SHADER_SLOT_COUNT; slot++) {
+        shaders[slot] = create_shader(device, &SHADER_SPECS[slot]);
+    }
 
-    solid_pipeline = create_pipeline(device, vertex_shader, solid_fragment_shader, CANVAS_TEXTURE_FORMAT, true, true);
-    direct_pipeline = create_pipeline(device, vertex_shader, direct_fragment_shader, CANVAS_TEXTURE_FORMAT, true, true);
-    palette_4_pipeline =
-        create_pipeline(device, vertex_shader, palette_4_fragment_shader, CANVAS_TEXTURE_FORMAT, true, true);
-    palette_8_pipeline =
-        create_pipeline(device, vertex_shader, palette_8_fragment_shader, CANVAS_TEXTURE_FORMAT, true, true);
-    screen_pipeline =
-        create_pipeline(device, vertex_shader, screen_fragment_shader, swapchain_texture_format, false, false);
-    scanline_pipeline =
-        create_pipeline(device, vertex_shader, scanline_fragment_shader, swapchain_texture_format, false, false);
+    const _PipelineSpec canvas_specs[4] = {
+        { SHADER_SOLID, CANVAS_TEXTURE_FORMAT, true, true },
+        { SHADER_DIRECT, CANVAS_TEXTURE_FORMAT, true, true },
+        { SHADER_PALETTE_4, CANVAS_TEXTURE_FORMAT, true, true },
+        { SHADER_PALETTE_8, CANVAS_TEXTURE_FORMAT, true, true },
+    };
+    SDL_GPUGraphicsPipeline** canvas_pipelines[4] = {
+        &solid_pipeline, &direct_pipeline, &palette_4_pipeline, &palette_8_pipeline,
+    };
 
-    SDL_ReleaseGPUShader(device, vertex_shader);
-    SDL_ReleaseGPUShader(device, solid_fragment_shader);
-    SDL_ReleaseGPUShader(device, direct_fragment_shader);
-    SDL_ReleaseGPUShader(device, palette_4_fragment_shader);
-    SDL_ReleaseGPUShader(device, palette_8_fragment_shader);
-    SDL_ReleaseGPUShader(device, screen_fragment_shader);
-    SDL_ReleaseGPUShader(device, scanline_fragment_shader);
+    for (int p = 0; p < 4; p++) {
+        *canvas_pipelines[p] = create_pipeline(device, shaders, &canvas_specs[p]);
+    }
 
-    // Init canvas
+    screen_pipeline = create_pipeline(
+        device, shaders, &(const _PipelineSpec) { SHADER_SCREEN, swapchain_format, false, false }
+    );
+    scanline_pipeline = create_pipeline(
+        device, shaders, &(const _PipelineSpec) { SHADER_SCANLINE, swapchain_format, false, false }
+    );
 
+    for (int slot = 0; slot < SHADER_SLOT_COUNT; slot++) {
+        SDL_ReleaseGPUShader(device, shaders[slot]);
+    }
+}
+
+// Canvas and depth render targets.
+static void init_canvas(void) {
     canvas_texture = SDL_CreateGPUTexture(
         device,
         &(SDL_GPUTextureCreateInfo) {
@@ -634,9 +647,10 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
             .num_levels = 1,
         }
     );
+}
 
-    // Init vertex buffer
-
+// Quad vertex buffer and its upload transfer buffer.
+static void init_vertex_buffer(void) {
     const Uint32 vertex_buffer_max_size = QUADS_MAX * 4 * sizeof(_Vertex);
 
     vertex_buffer = SDL_CreateGPUBuffer(
@@ -654,10 +668,12 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
             .size = vertex_buffer_max_size,
         }
     );
+}
 
-    // Init index buffer
-
+// Index buffer plus the static quad index data staged for upload.
+static void init_index_buffer(_StaticUploads* uploads) {
     const Uint32 index_buffer_size = sizeof(Uint16) * 6 * QUADS_MAX;
+    uploads->index_buffer_size = index_buffer_size;
 
     index_buffer = SDL_CreateGPUBuffer(
         device,
@@ -667,7 +683,7 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
         }
     );
 
-    SDL_GPUTransferBuffer* index_transfer_buffer = SDL_CreateGPUTransferBuffer(
+    uploads->index_transfer_buffer = SDL_CreateGPUTransferBuffer(
         device,
         &(SDL_GPUTransferBufferCreateInfo) {
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
@@ -675,7 +691,7 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
         }
     );
 
-    Uint16* index_transfer_ptr = SDL_MapGPUTransferBuffer(device, index_transfer_buffer, false);
+    Uint16* index_transfer_ptr = SDL_MapGPUTransferBuffer(device, uploads->index_transfer_buffer, false);
 
     for (int i = 0; i < QUADS_MAX; i++) {
         index_transfer_ptr[i * 6 + 0] = i * 4 + 0;
@@ -686,11 +702,13 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
         index_transfer_ptr[i * 6 + 5] = i * 4 + 3;
     }
 
-    SDL_UnmapGPUTransferBuffer(device, index_transfer_buffer);
+    SDL_UnmapGPUTransferBuffer(device, uploads->index_transfer_buffer);
+}
 
-    // Init screen quad
-
+// Fullscreen-quad buffer with the four corner vertices staged.
+static void init_screen_quad(_StaticUploads* uploads) {
     const Uint32 screen_vertex_buffer_size = 4 * sizeof(_Vertex);
+    uploads->screen_vertex_buffer_size = screen_vertex_buffer_size;
 
     screen_vertex_buffer = SDL_CreateGPUBuffer(
         device,
@@ -700,7 +718,7 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
         }
     );
 
-    SDL_GPUTransferBuffer* screen_vertex_transfer_buffer = SDL_CreateGPUTransferBuffer(
+    uploads->screen_vertex_transfer_buffer = SDL_CreateGPUTransferBuffer(
         device,
         &(SDL_GPUTransferBufferCreateInfo) {
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
@@ -731,13 +749,14 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
         screen_vertices[i].color = (_Color) { .r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f };
     }
 
-    _Vertex* screen_vertex_transfer_ptr = SDL_MapGPUTransferBuffer(device, screen_vertex_transfer_buffer, false);
+    _Vertex* screen_vertex_transfer_ptr = SDL_MapGPUTransferBuffer(device, uploads->screen_vertex_transfer_buffer, false);
 
     SDL_memcpy(screen_vertex_transfer_ptr, screen_vertices, sizeof(screen_vertices));
-    SDL_UnmapGPUTransferBuffer(device, screen_vertex_transfer_buffer);
+    SDL_UnmapGPUTransferBuffer(device, uploads->screen_vertex_transfer_buffer);
+}
 
-    // Init sampler
-
+// Nearest filtering with clamped edges.
+static void init_sampler(void) {
     sampler = SDL_CreateGPUSampler(
         device,
         &(SDL_GPUSamplerCreateInfo) {
@@ -749,22 +768,23 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
             .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         }
     );
+}
 
-    // Upload up-front data
-
+// Upload the index and screen-quad staging buffers, then release them.
+static void upload_static_data(const _StaticUploads* uploads) {
     SDL_GPUCommandBuffer* upload_cmd_buf = SDL_AcquireGPUCommandBuffer(device);
-    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(upload_cmd_buf);
+    SDL_GPUCopyPass* copy_pass=SDL_BeginGPUCopyPass(upload_cmd_buf);
 
     SDL_UploadToGPUBuffer(
         copy_pass,
         &(SDL_GPUTransferBufferLocation) {
-            .transfer_buffer = index_transfer_buffer,
+            .transfer_buffer = uploads->index_transfer_buffer,
             .offset = 0,
         },
         &(SDL_GPUBufferRegion) {
             .buffer = index_buffer,
             .offset = 0,
-            .size = index_buffer_size,
+            .size = uploads->index_buffer_size,
         },
         false
     );
@@ -772,28 +792,79 @@ static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info
     SDL_UploadToGPUBuffer(
         copy_pass,
         &(SDL_GPUTransferBufferLocation) {
-            .transfer_buffer = screen_vertex_transfer_buffer,
+            .transfer_buffer = uploads->screen_vertex_transfer_buffer,
             .offset = 0,
         },
         &(SDL_GPUBufferRegion) {
             .buffer = screen_vertex_buffer,
             .offset = 0,
-            .size = screen_vertex_buffer_size,
+            .size = uploads->screen_vertex_buffer_size,
         },
         false
     );
 
     SDL_EndGPUCopyPass(copy_pass);
     SDL_SubmitGPUCommandBuffer(upload_cmd_buf);
-    SDL_ReleaseGPUTransferBuffer(device, index_transfer_buffer);
-    SDL_ReleaseGPUTransferBuffer(device, screen_vertex_transfer_buffer);
+    SDL_ReleaseGPUTransferBuffer(device, uploads->index_transfer_buffer);
+    SDL_ReleaseGPUTransferBuffer(device, uploads->screen_vertex_transfer_buffer);
+}
+
+static SDL_Window* SDLGPURenderer_Init(const SDLRenderBackendInitInfo* init_info) {
+    // Init window and GPU device
+
+    window = SDL_CreateWindow(
+        init_info->app_name, init_info->window_width, init_info->window_height, init_info->window_flags
+    );
+
+    if (window == NULL) {
+        SDL_Log("Failed to create window: %s", SDL_GetError());
+        return NULL;
+    }
+
+    device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL, false, NULL);
+
+    if (device == NULL) {
+        SDL_Log("Failed to create GPU device: %s", SDL_GetError());
+        SDL_DestroyWindow(window);
+        return NULL;
+    }
+
+    SDL_ClaimWindowForGPUDevice(device, window);
+    setup_present_mode();
+
+    if (!SDL_SetGPUSwapchainParameters(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, present_mode)) {
+        SDL_Log("Failed to set GPU swapchain parameters: %s", SDL_GetError());
+        SDL_ReleaseWindowFromGPUDevice(device, window);
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        return NULL;
+    }
+
+    init_common_state();
+
+    const SDL_GPUTextureFormat swapchain_format = SDL_GetGPUSwapchainTextureFormat(device, window);
+    init_shaders(swapchain_format);
+
+    init_canvas();
+
+    init_vertex_buffer();
+
+    _StaticUploads uploads = { 0 };
+
+    init_index_buffer(&uploads);
+
+    init_screen_quad(&uploads);
+
+    init_sampler();
+
+    upload_static_data(&uploads);
 
 #if DEBUG && IMGUI
     ImGuiW_Init(
         window,
         &(ImGui_ImplSDLGPU3_InitInfo) {
             .Device = device,
-            .ColorTargetFormat = swapchain_texture_format,
+            .ColorTargetFormat = swapchain_format,
             .PresentMode = present_mode,
         }
     );
@@ -826,123 +897,183 @@ static void SDLGPURenderer_Quit() {
     SDL_DestroyWindow(window);
 }
 
-static void SDLGPURenderer_RenderFrame(SDL_Rect viewport) {
-    SDL_GPUCommandBuffer* command_buffer = SDL_AcquireGPUCommandBuffer(device);
-
-    // Delete stale textures
-
+// Release textures queued by create calls since the last frame.
+static void release_stale_textures(void) {
     for (int i = 0; i < arrlen(textures_to_delete); i++) {
         SDL_ReleaseGPUTexture(device, textures_to_delete[i]);
     }
+}
 
-    // Prepare texture and vertex data
+// Bind a single vertex buffer at offset 0.
+static void bind_vertex_buffer(SDL_GPURenderPass* pass, SDL_GPUBuffer* buffer) {
+    SDL_BindGPUVertexBuffers(pass, 0, (SDL_GPUBufferBinding[]) { { .buffer = buffer, .offset = 0 } }, 1);
+}
 
+// Bind the shared quad index buffer (16-bit indices).
+static void bind_index_buffer(SDL_GPURenderPass* pass) {
+    SDL_BindGPUIndexBuffer(pass, (SDL_GPUBufferBinding[]) { { .buffer = index_buffer, .offset = 0 } }, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+}
+
+// Materialise queued texture creations; returns per-texture upload info.
+static _TextureUploadInfo* create_pending_textures(void) {
     _TextureUploadInfo* texture_uploads = NULL;
-
     for (int i = 0; i < arrlen(textures_to_create); i++) {
         const _TextureCreateInfo* info = &textures_to_create[i];
-
-        SDL_GPUTransferBuffer* texture_transfer_buffer = SDL_CreateGPUTransferBuffer(
-            device,
-            &(SDL_GPUTransferBufferCreateInfo) {
-                .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-                .size = info->size,
-            }
-        );
-
+        SDL_GPUTransferBuffer* texture_transfer_buffer = SDL_CreateGPUTransferBuffer(device,
+            &(SDL_GPUTransferBufferCreateInfo) { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = info->size });
         void* texture_transfer_ptr = SDL_MapGPUTransferBuffer(device, texture_transfer_buffer, false);
         SDL_memcpy(texture_transfer_ptr, info->pixels, info->size);
         SDL_UnmapGPUTransferBuffer(device, texture_transfer_buffer);
-
-        SDL_GPUTexture* texture = SDL_CreateGPUTexture(
-            device,
+        SDL_GPUTexture* texture = SDL_CreateGPUTexture(device,
             &(SDL_GPUTextureCreateInfo) {
-                .type = SDL_GPU_TEXTURETYPE_2D,
-                .format = info->format,
-                .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                .width = info->width,
-                .height = info->height,
-                .layer_count_or_depth = 1,
-                .num_levels = 1,
-            }
-        );
-
+                .type = SDL_GPU_TEXTURETYPE_2D, .format = info->format, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                .width = info->width, .height = info->height, .layer_count_or_depth = 1, .num_levels = 1,
+            });
         _TextureUploadInfo* upload = arraddnptr(texture_uploads, 1);
         upload->texture = texture;
         upload->transfer_buffer = texture_transfer_buffer;
         upload->w = info->width;
         upload->h = info->height;
-
         if (info->is_palette) {
             palettes[info->index] = texture;
         } else {
             textures[info->index] = (_Texture) {
-                .handle = texture,
-                .width = info->width,
-                .height = info->height,
-                .palette_type = info->palette_type,
+                .handle = texture, .width = info->width, .height = info->height, .palette_type = info->palette_type,
             };
         }
     }
+    return texture_uploads;
+}
 
+// Fill the vertex transfer buffer from the queued quads.
+static void upload_quads(void) {
     if (arrlen(quads) > 0) {
         _Vertex* vertex_transfer_ptr = SDL_MapGPUTransferBuffer(device, vertex_transfer_buffer, false);
-
         for (int i = 0; i < arrlen(quads); i++) {
             const int vertex_base = i * 4;
             const _Quad* quad = &quads[i];
-
-            for (int i = 0; i < 4; i++) {
-                vertex_transfer_ptr[vertex_base + i].position.x = quad->positions[i].x;
-                vertex_transfer_ptr[vertex_base + i].position.y = quad->positions[i].y;
-                vertex_transfer_ptr[vertex_base + i].position.z = quad->z;
-                vertex_transfer_ptr[vertex_base + i].tex_coord = quad->tex_coords[i];
-                vertex_transfer_ptr[vertex_base + i].color = quad->color;
+            for (int j = 0; j < 4; j++) {
+                vertex_transfer_ptr[vertex_base + j].position.x = quad->positions[j].x;
+                vertex_transfer_ptr[vertex_base + j].position.y = quad->positions[j].y;
+                vertex_transfer_ptr[vertex_base + j].position.z = quad->z;
+                vertex_transfer_ptr[vertex_base + j].tex_coord = quad->tex_coords[j];
+                vertex_transfer_ptr[vertex_base + j].color = quad->color;
             }
         }
-
         SDL_UnmapGPUTransferBuffer(device, vertex_transfer_buffer);
     }
+}
 
-    // Upload
-
-    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(command_buffer);
-
+// Copy texture uploads and quad vertices into GPU storage.
+static void copy_uploads(SDL_GPUCopyPass* copy_pass, const _TextureUploadInfo* texture_uploads) {
     for (int i = 0; i < arrlen(texture_uploads); i++) {
         const _TextureUploadInfo* upload = &texture_uploads[i];
-
-        SDL_UploadToGPUTexture(
-            copy_pass,
-            &(SDL_GPUTextureTransferInfo) {
-                .transfer_buffer = upload->transfer_buffer,
-                .offset = 0,
-            },
-            &(SDL_GPUTextureRegion) {
-                .texture = upload->texture,
-                .w = upload->w,
-                .h = upload->h,
-                .d = 1,
-            },
-            false
-        );
+        SDL_UploadToGPUTexture(copy_pass,
+            &(SDL_GPUTextureTransferInfo) { .transfer_buffer = upload->transfer_buffer, .offset = 0 },
+            &(SDL_GPUTextureRegion) { .texture = upload->texture, .w = upload->w, .h = upload->h, .d = 1 },
+            false);
     }
-
     if (arrlen(quads) > 0) {
-        SDL_UploadToGPUBuffer(
-            copy_pass,
-            &(SDL_GPUTransferBufferLocation) {
-                .transfer_buffer = vertex_transfer_buffer,
-                .offset = 0,
-            },
+        SDL_UploadToGPUBuffer(copy_pass,
+            &(SDL_GPUTransferBufferLocation) { .transfer_buffer = vertex_transfer_buffer, .offset = 0 },
             &(SDL_GPUBufferRegion) {
-                .buffer = vertex_buffer,
-                .offset = 0,
-                .size = arrlen(quads) * 4 * sizeof(_Vertex),
+                .buffer = vertex_buffer, .offset = 0, .size = arrlen(quads) * 4 * sizeof(_Vertex),
             },
-            false
-        );
+            false);
     }
+}
 
+// Bind the pipeline and fragment samplers one quad needs.
+static void bind_quad_texture(SDL_GPURenderPass* canvas_pass, int index) {
+    const _Quad* quad = &quads[index];
+    if (quad->texture_index == -1) {
+        SDL_BindGPUGraphicsPipeline(canvas_pass, solid_pipeline);
+        return;
+    }
+    const _Texture* texture = &textures[quad->texture_index];
+    SDL_GPUGraphicsPipeline* pipeline = direct_pipeline;
+    bool has_palette = false;
+    switch (texture->palette_type) {
+    case PALETTE_4:
+        pipeline = palette_4_pipeline;
+        has_palette = true;
+        break;
+    case PALETTE_8:
+        pipeline = palette_8_pipeline;
+        has_palette = true;
+        break;
+    default:
+        break;
+    }
+    SDL_GPUTextureSamplerBinding bindings[2] = { { .texture = texture->handle, .sampler = sampler } };
+    Uint32 num_bindings = 1;
+    if (has_palette) {
+        bindings[1] = (SDL_GPUTextureSamplerBinding) { .texture = palettes[quad->palette_index], .sampler = sampler };
+        num_bindings = 2;
+    }
+    SDL_BindGPUGraphicsPipeline(canvas_pass, pipeline);
+    SDL_BindGPUFragmentSamplers(canvas_pass, 0, bindings, num_bindings);
+}
+
+// Canvas pass: clear, bind quad buffers, draw every queued quad.
+static void render_canvas_pass(SDL_GPUCommandBuffer* command_buffer) {
+    SDL_GPURenderPass* canvas_pass=SDL_BeginGPURenderPass(command_buffer,
+        &(SDL_GPUColorTargetInfo) {
+            .clear_color = { 0, 0, 0, 1 }, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE,
+            .texture = canvas_texture,
+        },
+        1,
+        &(SDL_GPUDepthStencilTargetInfo) {
+            .texture = depth_texture, .clear_depth = 1.0f, .load_op = SDL_GPU_LOADOP_CLEAR,
+            .store_op = SDL_GPU_STOREOP_DONT_CARE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE,
+            .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE,
+        });
+    bind_vertex_buffer(canvas_pass, vertex_buffer);
+    bind_index_buffer(canvas_pass);
+    for (int i = 0; i < arrlen(quads); i++) {
+        bind_quad_texture(canvas_pass, i);
+        SDL_DrawGPUIndexedPrimitives(canvas_pass, 6, 1, i * 6, 0, 0);
+    }
+    SDL_EndGPURenderPass(canvas_pass);
+}
+
+// Screen pass body: viewport, pipeline choice, canvas blit with optional scanlines.
+static void render_screen_pass(SDL_GPUCommandBuffer* command_buffer, SDL_GPURenderPass* screen_pass, SDL_Rect viewport) {
+    SDL_SetGPUViewport(screen_pass, &(SDL_GPUViewport) {
+        .x = viewport.x, .y = viewport.y, .w = viewport.w, .h = viewport.h, .min_depth = 0, .max_depth = 1,
+    });
+    if (scanline_intensity > 0) {
+        SDL_BindGPUGraphicsPipeline(screen_pass, scanline_pipeline);
+    } else {
+        SDL_BindGPUGraphicsPipeline(screen_pass, screen_pipeline);
+    }
+    bind_vertex_buffer(screen_pass, screen_vertex_buffer);
+    bind_index_buffer(screen_pass);
+    SDL_BindGPUFragmentSamplers(screen_pass, 0,
+        (SDL_GPUTextureSamplerBinding[]) { { .texture = canvas_texture, .sampler = sampler } }, 1);
+    SDL_PushGPUFragmentUniformData(command_buffer, 0,
+        &((const _ScanlineUniforms) { .scanline_intensity = scanline_intensity }), sizeof(_ScanlineUniforms));
+    SDL_DrawGPUIndexedPrimitives(screen_pass, 6, 1, 0, 0, 0);
+}
+
+// Release per-frame texture upload staging.
+static void release_uploads(const _TextureUploadInfo* texture_uploads) {
+    for (int i = 0; i < arrlen(texture_uploads); i++) {
+        SDL_ReleaseGPUTransferBuffer(device, texture_uploads[i].transfer_buffer);
+    }
+    arrfree(texture_uploads);
+}
+
+static void SDLGPURenderer_RenderFrame(SDL_Rect viewport) {
+    SDL_GPUCommandBuffer* command_buffer = SDL_AcquireGPUCommandBuffer(device);
+
+    release_stale_textures();
+
+    _TextureUploadInfo* texture_uploads = create_pending_textures();
+    upload_quads();
+
+    SDL_GPUCopyPass* copy_pass=SDL_BeginGPUCopyPass(command_buffer);
+    copy_uploads(copy_pass, texture_uploads);
     SDL_EndGPUCopyPass(copy_pass);
 
     // Render
@@ -955,122 +1086,7 @@ static void SDLGPURenderer_RenderFrame(SDL_Rect viewport) {
         ImGuiW_PrepareDrawData(command_buffer);
 #endif
 
-        SDL_GPURenderPass* canvas_pass = SDL_BeginGPURenderPass(
-            command_buffer,
-            &(SDL_GPUColorTargetInfo) {
-                .clear_color = { 0, 0, 0, 1 },
-                .load_op = SDL_GPU_LOADOP_CLEAR,
-                .store_op = SDL_GPU_STOREOP_STORE,
-                .texture = canvas_texture,
-            },
-            1,
-            &(SDL_GPUDepthStencilTargetInfo) {
-                .texture = depth_texture,
-                .clear_depth = 1.0f,
-                .load_op = SDL_GPU_LOADOP_CLEAR,
-                .store_op = SDL_GPU_STOREOP_DONT_CARE,
-                .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE,
-                .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE,
-            }
-        );
-
-        SDL_BindGPUVertexBuffers(
-            canvas_pass,
-            0,
-            (SDL_GPUBufferBinding[]) {
-                {
-                    .buffer = vertex_buffer,
-                    .offset = 0,
-                },
-            },
-            1
-        );
-
-        SDL_BindGPUIndexBuffer(
-            canvas_pass,
-            (SDL_GPUBufferBinding[]) {
-                {
-                    .buffer = index_buffer,
-                    .offset = 0,
-                },
-            },
-            SDL_GPU_INDEXELEMENTSIZE_16BIT
-        );
-
-        for (int i = 0; i < arrlen(quads); i++) {
-            const _Quad* quad = &quads[i];
-
-            if (quad->texture_index == -1) {
-                SDL_BindGPUGraphicsPipeline(canvas_pass, solid_pipeline);
-            } else {
-                const _Texture* texture = &textures[quad->texture_index];
-
-                switch (texture->palette_type) {
-                case PALETTE_NONE:
-                    SDL_BindGPUGraphicsPipeline(canvas_pass, direct_pipeline);
-
-                    SDL_BindGPUFragmentSamplers(
-                        canvas_pass,
-                        0,
-                        (SDL_GPUTextureSamplerBinding[]) {
-                            {
-                                .texture = texture->handle,
-                                .sampler = sampler,
-                            },
-                        },
-                        1
-                    );
-
-                    break;
-
-                case PALETTE_4:
-                    SDL_BindGPUGraphicsPipeline(canvas_pass, palette_4_pipeline);
-
-                    SDL_BindGPUFragmentSamplers(
-                        canvas_pass,
-                        0,
-                        (SDL_GPUTextureSamplerBinding[]) {
-                            {
-                                .texture = texture->handle,
-                                .sampler = sampler,
-                            },
-                            {
-                                .texture = palettes[quad->palette_index],
-                                .sampler = sampler,
-                            },
-                        },
-                        2
-                    );
-
-                    break;
-
-                case PALETTE_8:
-                    SDL_BindGPUGraphicsPipeline(canvas_pass, palette_8_pipeline);
-
-                    SDL_BindGPUFragmentSamplers(
-                        canvas_pass,
-                        0,
-                        (SDL_GPUTextureSamplerBinding[]) {
-                            {
-                                .texture = texture->handle,
-                                .sampler = sampler,
-                            },
-                            {
-                                .texture = palettes[quad->palette_index],
-                                .sampler = sampler,
-                            },
-                        },
-                        2
-                    );
-
-                    break;
-                }
-            }
-
-            SDL_DrawGPUIndexedPrimitives(canvas_pass, 6, 1, i * 6, 0, 0);
-        }
-
-        SDL_EndGPURenderPass(canvas_pass);
+        render_canvas_pass(command_buffer);
 
         SDL_GPURenderPass* screen_pass = SDL_BeginGPURenderPass(
             command_buffer,
@@ -1084,69 +1100,7 @@ static void SDLGPURenderer_RenderFrame(SDL_Rect viewport) {
             NULL
         );
 
-        SDL_SetGPUViewport(
-            screen_pass,
-            &(SDL_GPUViewport) {
-                .x = viewport.x,
-                .y = viewport.y,
-                .w = viewport.w,
-                .h = viewport.h,
-                .min_depth = 0,
-                .max_depth = 1,
-            }
-        );
-
-        if (scanline_intensity > 0) {
-            SDL_BindGPUGraphicsPipeline(screen_pass, scanline_pipeline);
-        } else {
-            SDL_BindGPUGraphicsPipeline(screen_pass, screen_pipeline);
-        }
-
-        SDL_BindGPUVertexBuffers(
-            screen_pass,
-            0,
-            (SDL_GPUBufferBinding[]) {
-                {
-                    .buffer = screen_vertex_buffer,
-                    .offset = 0,
-                },
-            },
-            1
-        );
-
-        SDL_BindGPUIndexBuffer(
-            screen_pass,
-            (SDL_GPUBufferBinding[]) {
-                {
-                    .buffer = index_buffer,
-                    .offset = 0,
-                },
-            },
-            SDL_GPU_INDEXELEMENTSIZE_16BIT
-        );
-
-        SDL_BindGPUFragmentSamplers(
-            screen_pass,
-            0,
-            (SDL_GPUTextureSamplerBinding[]) {
-                {
-                    .texture = canvas_texture,
-                    .sampler = sampler,
-                },
-            },
-            1
-        );
-
-        SDL_PushGPUFragmentUniformData(
-            command_buffer,
-            0,
-            &((const _ScanlineUniforms) {
-                .scanline_intensity = scanline_intensity,
-            }),
-            sizeof(_ScanlineUniforms)
-        );
-
-        SDL_DrawGPUIndexedPrimitives(screen_pass, 6, 1, 0, 0, 0);
+        render_screen_pass(command_buffer, screen_pass, viewport);
 
 #if DEBUG && IMGUI
         ImGuiW_RenderDrawData(command_buffer, screen_pass);
@@ -1157,13 +1111,7 @@ static void SDLGPURenderer_RenderFrame(SDL_Rect viewport) {
 
     SDL_SubmitGPUCommandBuffer(command_buffer);
 
-    // Cleanup
-
-    for (int i = 0; i < arrlen(texture_uploads); i++) {
-        SDL_ReleaseGPUTransferBuffer(device, texture_uploads[i].transfer_buffer);
-    }
-
-    arrfree(texture_uploads);
+    release_uploads(texture_uploads);
     arrsetlen(quads, 0);
     arrsetlen(textures_to_delete, 0);
     arrsetlen(textures_to_create, 0);
