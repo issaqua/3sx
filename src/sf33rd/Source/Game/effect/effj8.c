@@ -258,7 +258,8 @@ static void dragonfly_side_move(WORK_Other* ewk, int left) {
     }
 }
 
-/* 0000/0004 dive timing values, indexed by `first` (original literals). */
+/* 0000/0004 dive timing values, indexed by `first`: 0 = dragonfly_move_0000,
+ * 1 = dragonfly_move_0004 (original literals). */
 static const s16 dive_timer_init[2] = { 150, 180 };
 static const s32 dive_sp_a0[2] = { -0x32C5F, 0x364FA };
 static const s32 dive_sp_a1[2] = { -0x1B4E, -0x27D2 };
@@ -269,7 +270,7 @@ static const s16 dive_exit_pos1[2] = { 91, 92 };
 static void dive_setup(WORK_Other* ewk, int first) {
     ewk->wu.routine_no[2]++;
 
-    if (first) {
+    if (!first) {
         ewk->wu.rl_flag = 1;
         ewk->wu.xyz[0].disp.pos = bg_w.bgw[1].r_limit2 + bg_w.pos_offset + 32;
         ewk->wu.xyz[0].disp.low = 0;
@@ -313,7 +314,7 @@ static void dive_exit(WORK_Other* ewk, int first) {
     add_y_sub(&ewk->wu);
 }
 
-/* Shared 0000/0004 dive pattern (first selects the 0000 extras). */
+/* Shared 0000/0004 dive pattern (first==0 selects the 0000 extras). */
 static void dragonfly_dive(WORK_Other* ewk, int first) {
     char_move(&ewk->wu);
 
@@ -418,11 +419,11 @@ void dragonfly_r_move(WORK_Other* ewk) {
 /* ===================== Flight index patterns ===================== */
 
 void dragonfly_move_0000(WORK_Other* ewk) {
-    dragonfly_dive(ewk, 1);
+    dragonfly_dive(ewk, 0);
 }
 
 void dragonfly_move_0004(WORK_Other* ewk) {
-    dragonfly_dive(ewk, 0);
+    dragonfly_dive(ewk, 1);
 }
 
 /* 0001: char_move per case; case 2 falls through into case 3 (original). */
