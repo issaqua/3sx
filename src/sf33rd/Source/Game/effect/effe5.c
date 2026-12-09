@@ -49,127 +49,258 @@ const u16 illusion_setup_table[13][2] = {
 s32 check_new_after_image(WORK_Other* ewk, PLW* mwk);
 void setup_illusion_data(WORK_Other* ewk, PLW* mwk);
 
-void effect_E5_move(WORK_Other* ewk) {
-    PLW* mwk = (PLW*)ewk->my_master;
-    s16 i;
+/* ===================== Lane B: shallow decomposition =====================
+ * effect_E5_move (baseline: cc = 53, nesting depth 5, a goto, and a 25-term
+ * conditional - Bumpy Road + Deep Nested Complexity reds at baseline) splits
+ * into phase helpers and named single-bit predicates. Behaviour-preserving:
+ * - the original case-0 fallthrough into case 1 is an explicit call at the
+ *   end of e5_phase_setup (its dead/flag guards still exit early, exactly
+ *   like the original breaks);
+ * - the original `goto jump` (reset routines WITHOUT clearing
+ *   image_setup_flag) is an explicit e5_reset_routines call in e5_phase_run;
+ * - the dir_old stop condition keeps its exact left-to-right evaluation and
+ *   short-circuit order, including the side-effecting --direction decrement
+ *   that only happens when all four guards of the 0x01 clause hold;
+ * - the inner routine_no[1]/routine_no[2] switches (with their fallthroughs)
+ *   move verbatim into e5_step_illusion / e5_step_spread.
+ */
 
-    switch (ewk->wu.routine_no[0]) {
+static void e5_phase_run(WORK_Other* ewk, PLW* mwk);
+
+static void e5_reset_routines(WORK_Other* ewk) {
+    ewk->wu.routine_no[0] = ewk->wu.routine_no[1] = ewk->wu.routine_no[2] = 0;
+}
+
+/* dir_old bit 0x01: on-frame direction countdown. The decrement happens only
+ * when all four guards hold - same order as the original && chain. */
+static int e5_dir_countdown_stop(WORK_Other* ewk, PLW* mwk) {
+    if ((ewk->wu.dir_old & 1) == 0) {
+        return 0;
+    }
+
+    if (EXE_flag != 0) {
+        return 0;
+    }
+
+    if (Game_pause != 0) {
+        return 0;
+    }
+
+    if (mwk->wu.hit_stop > 0) {
+        return 0;
+    }
+
+    return --ewk->wu.direction == 0;
+}
+
+/* dir_old bit 0x02: master routine moved while the illusion tracks it. */
+static int e5_master_routine_stop(WORK_Other* ewk, PLW* mwk) {
+    if ((ewk->wu.dir_old & 2) == 0) {
+        return 0;
+    }
+
+    if (ewk->wu.routine_no[5] == mwk->wu.routine_no[1] && ewk->wu.routine_no[6] == mwk->wu.routine_no[2]) {
+        return 0;
+    }
+
+    return mwk->image_data_index != 11 || mwk->wu.routine_no[1] != 4 || mwk->wu.routine_no[3] != 0;
+}
+
+/* dir_old bit 0x04: SA is available. */
+static int e5_sa_stop(WORK_Other* ewk, PLW* mwk) {
+    return (ewk->wu.dir_old & 4) != 0 && mwk->sa->ok != -1;
+}
+
+/* dir_old bit 0x08: target's routine left the illusion-compatible set {4, 2}. */
+static int e5_target_routine_stop(WORK_Other* ewk, PLW* mwk) {
+    if ((ewk->wu.dir_old & 8) == 0) {
+        return 0;
+    }
+
+    s16 trno = ((WORK*)mwk->wu.target_adrs)->routine_no[1];
+
+    return trno != 4 && trno != 2;
+}
+
+/* dir_old bit 0x10: master's routine left {4, 2}. */
+static int e5_master_move_stop(WORK_Other* ewk, PLW* mwk) {
+    return (ewk->wu.dir_old & 0x10) != 0 && mwk->wu.routine_no[1] != 4 && mwk->wu.routine_no[1] != 2;
+}
+
+/* dir_old bit 0x20: target's waza kind changed since setup. */
+static int e5_att_set_stop(WORK_Other* ewk, PLW* mwk) {
+    return (ewk->wu.dir_old & 0x20) != 0 && ewk->wu.total_att_set != ((WORK*)mwk->wu.target_adrs)->kind_of_waza;
+}
+
+/* dir_old bit 0x40: master's waza kind changed since setup. */
+static int e5_paring_stop(WORK_Other* ewk, PLW* mwk) {
+    return (ewk->wu.dir_old & 0x40) != 0 && ewk->wu.total_paring != mwk->wu.kind_of_waza;
+}
+
+/* dir_old bit 0x80: dp flag raised. */
+static int e5_dp_stop(WORK_Other* ewk) {
+    return (ewk->wu.dir_old & 0x80) != 0 && pcon_dp_flag;
+}
+
+/* The original 25-term stop conditional, split into its eight dir_old clauses
+ * in the original left-to-right order (only clause 0x01 has side effects). */
+static int e5_stop_condition(WORK_Other* ewk, PLW* mwk) {
+    return e5_dir_countdown_stop(ewk, mwk) || e5_master_routine_stop(ewk, mwk) || e5_sa_stop(ewk, mwk) ||
+           e5_target_routine_stop(ewk, mwk) || e5_master_move_stop(ewk, mwk) || e5_att_set_stop(ewk, mwk) ||
+           e5_paring_stop(ewk, mwk) || e5_dp_stop(ewk);
+}
+
+/* Original case 0: illusion setup, then fallthrough into case 1. */
+static void e5_phase_setup(WORK_Other* ewk, PLW* mwk) {
+    if (ewk->wu.dead_f == 1) {
+        ewk->wu.routine_no[0] = 2;
+        mwk->image_setup_flag = 0;
+        return;
+    }
+
+    if (mwk->image_setup_flag == 0) {
+        return;
+    }
+
+    if (mwk->image_data_index == 11 && mwk->kind_of_blocking == 2) {
+        mwk->image_data_index = 33;
+    }
+
+    setup_illusion_data(ewk, mwk);
+
+    if (ewk->wu.old_rno[2]) {
+        ewk->wu.routine_no[1] = 1;
+    } else {
+        ewk->wu.routine_no[1] = 0;
+    }
+
+    ewk->wu.routine_no[0] = 1;
+    ewk->wu.routine_no[2] = 0;
+
+    /* original: fallthrough into case 1 */
+    e5_phase_run(ewk, mwk);
+}
+
+/* routine_no[1] == 0: E7 illusion chain (inner routine_no[2] switch verbatim). */
+static void e5_step_illusion(WORK_Other* ewk, PLW* mwk) {
+    if (mwk->image_setup_flag == 0) {
+        ewk->wu.routine_no[0] = 0;
+        ewk->wu.routine_no[1] = 0;
+        return;
+    }
+
+    switch (ewk->wu.routine_no[2]) {
     case 0:
-        if (ewk->wu.dead_f == 1) {
-            ewk->wu.routine_no[0] = 2;
-            mwk->image_setup_flag = 0;
-            break;
-        }
-
-        if (mwk->image_setup_flag == 0) {
-            break;
-        }
-
-        if (mwk->image_data_index == 11 && mwk->kind_of_blocking == 2) {
-            mwk->image_data_index = 33;
-        }
-
-        setup_illusion_data(ewk, mwk);
-
-        if (ewk->wu.old_rno[2]) {
-            ewk->wu.routine_no[1] = 1;
-        } else {
-            ewk->wu.routine_no[1] = 0;
-        }
-
-        ewk->wu.routine_no[0] = 1;
-        ewk->wu.routine_no[2] = 0;
+        ewk->wu.routine_no[2]++;
+        effect_E7_init(ewk, mwk);
         /* fallthrough */
 
     case 1:
-        if (ewk->wu.dead_f == 1) {
-            ewk->wu.routine_no[0] = 2;
-            mwk->image_setup_flag = 0;
+        ewk->wu.routine_no[2]++;
+        ewk->wu.dir_step = ewk->wu.dmcal_m;
+        /* fallthrough */
+
+    case 2:
+        if (EXE_flag != 0) {
             break;
         }
 
-        if (check_new_after_image(ewk, mwk) != 0) {
-            goto jump;
-        }
-
-        if ((ewk->wu.dir_old & 1 && EXE_flag == 0 && Game_pause == 0 && mwk->wu.hit_stop <= 0 &&
-             --ewk->wu.direction == 0) ||
-            (ewk->wu.dir_old & 2 &&
-             (ewk->wu.routine_no[5] != mwk->wu.routine_no[1] || ewk->wu.routine_no[6] != mwk->wu.routine_no[2]) &&
-             (mwk->image_data_index != 11 || mwk->wu.routine_no[1] != 4 || mwk->wu.routine_no[3] != 0)) ||
-            (ewk->wu.dir_old & 4 && mwk->sa->ok != -1) ||
-            (ewk->wu.dir_old & 8 && ((WORK*)mwk->wu.target_adrs)->routine_no[1] != 4 &&
-             ((WORK*)mwk->wu.target_adrs)->routine_no[1] != 2) ||
-            (ewk->wu.dir_old & 0x10 && mwk->wu.routine_no[1] != 4 && mwk->wu.routine_no[1] != 2) ||
-            (ewk->wu.dir_old & 0x20 && ewk->wu.total_att_set != ((WORK*)mwk->wu.target_adrs)->kind_of_waza) ||
-            (ewk->wu.dir_old & 0x40 && ewk->wu.total_paring != mwk->wu.kind_of_waza) ||
-            (ewk->wu.dir_old & 0x80 && pcon_dp_flag) || !mwk->image_setup_flag) {
-            mwk->image_setup_flag = 0;
-        jump:
-            ewk->wu.routine_no[0] = ewk->wu.routine_no[1] = ewk->wu.routine_no[2] = 0;
+        if (Game_pause != 0) {
             break;
         }
 
-        switch (ewk->wu.routine_no[1]) {
-        case 0:
-            if (mwk->image_setup_flag == 0) {
-                ewk->wu.routine_no[0] = 0;
-                ewk->wu.routine_no[1] = 0;
-                break;
-            }
-
-            switch (ewk->wu.routine_no[2]) {
-            case 0:
-                ewk->wu.routine_no[2]++;
-                effect_E7_init(ewk, mwk);
-                /* fallthrough */
-
-            case 1:
-                ewk->wu.routine_no[2]++;
-                ewk->wu.dir_step = ewk->wu.dmcal_m;
-                /* fallthrough */
-
-            case 2:
-                if (EXE_flag == 0 && Game_pause == 0 && --ewk->wu.dir_step <= 0) {
-                    effect_E7_init(ewk, mwk);
-                    ewk->wu.routine_no[2] = 1;
-                }
-
-                break;
-            }
-
-            break;
-
-        case 1:
-            if (mwk->image_setup_flag == 0) {
-                ewk->wu.routine_no[0] = 0;
-                ewk->wu.routine_no[1] = 0;
-                break;
-            }
-
-            switch (ewk->wu.routine_no[2]) {
-            case 0:
-                ewk->wu.routine_no[2]++;
-                ewk->wu.dir_step = 0;
-
-                if (ewk->wu.old_rno[5]) {
-                    for (i = 0; i < ewk->wu.dmcal_d; i++) {
-                        effect_E8_init(ewk, mwk, ewk->wu.dir_step);
-                        ewk->wu.dir_step += ewk->wu.dmcal_m;
-                    }
-                } else {
-                    for (i = 0; i < ewk->wu.dmcal_d; i++) {
-                        ewk->wu.dir_step += ewk->wu.dmcal_m;
-                        effect_E8_init(ewk, mwk, ewk->wu.dir_step);
-                    }
-                }
-
-                break;
-            }
-
-            break;
+        if (--ewk->wu.dir_step <= 0) {
+            effect_E7_init(ewk, mwk);
+            ewk->wu.routine_no[2] = 1;
         }
 
+        break;
+    }
+}
+
+/* old_rno[5] set: init at the current step, then advance (original loop 1 verbatim). */
+static void e5_spread_init_first(WORK_Other* ewk, PLW* mwk) {
+    s16 i;
+
+    for (i = 0; i < ewk->wu.dmcal_d; i++) {
+        effect_E8_init(ewk, mwk, ewk->wu.dir_step);
+        ewk->wu.dir_step += ewk->wu.dmcal_m;
+    }
+}
+
+/* old_rno[5] clear: advance, then init (original loop 2 verbatim). */
+static void e5_spread_step_first(WORK_Other* ewk, PLW* mwk) {
+    s16 i;
+
+    for (i = 0; i < ewk->wu.dmcal_d; i++) {
+        ewk->wu.dir_step += ewk->wu.dmcal_m;
+        effect_E8_init(ewk, mwk, ewk->wu.dir_step);
+    }
+}
+
+/* routine_no[1] == 1: E8 spread loop (inner routine_no[2] case 0 verbatim). */
+static void e5_step_spread(WORK_Other* ewk, PLW* mwk) {
+    if (mwk->image_setup_flag == 0) {
+        ewk->wu.routine_no[0] = 0;
+        ewk->wu.routine_no[1] = 0;
+        return;
+    }
+
+    if (ewk->wu.routine_no[2] != 0) {
+        return;
+    }
+
+    ewk->wu.routine_no[2]++;
+    ewk->wu.dir_step = 0;
+
+    if (ewk->wu.old_rno[5]) {
+        e5_spread_init_first(ewk, mwk);
+    } else {
+        e5_spread_step_first(ewk, mwk);
+    }
+}
+
+/* Original case 1: run phase. */
+static void e5_phase_run(WORK_Other* ewk, PLW* mwk) {
+    if (ewk->wu.dead_f == 1) {
+        ewk->wu.routine_no[0] = 2;
+        mwk->image_setup_flag = 0;
+        return;
+    }
+
+    if (check_new_after_image(ewk, mwk) != 0) {
+        /* original: goto jump - reset routines WITHOUT clearing image_setup_flag */
+        e5_reset_routines(ewk);
+        return;
+    }
+
+    if (e5_stop_condition(ewk, mwk) || !mwk->image_setup_flag) {
+        mwk->image_setup_flag = 0;
+        e5_reset_routines(ewk);
+        return;
+    }
+
+    switch (ewk->wu.routine_no[1]) {
+    case 0:
+        e5_step_illusion(ewk, mwk);
+        break;
+
+    case 1:
+        e5_step_spread(ewk, mwk);
+        break;
+    }
+}
+
+void effect_E5_move(WORK_Other* ewk) {
+    PLW* mwk = (PLW*)ewk->my_master;
+
+    switch (ewk->wu.routine_no[0]) {
+    case 0:
+        e5_phase_setup(ewk, mwk);
+        break;
+
+    case 1:
+        e5_phase_run(ewk, mwk);
         break;
 
     default:
